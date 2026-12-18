@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rua-flow"
+version = "0.1.0"
+description = "A Fast, Real-Time Harness for Robot-Use Agents"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "rua_flow/_vendor/freefall/LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "RoboSova-Team" }]
+dependencies = [
+  "httpx>=0.27",
+  "numpy>=1.26",
+  "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+robodojo = [
+  "PyYAML>=6.0",
+  "websockets>=12.0",
+  "msgpack>=1.0",
+]
+valen = [
+  "torch>=2.2",
+  "transformers>=5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/RoboSova-Team/RUA-Flow"
+Repository = "https://github.com/RoboSova-Team/RUA-Flow"
+
+[project.scripts]
+rua-flow = "rua_flow.cli:main"
+
+[tool.setuptools]
+packages = [
+  "rua_flow",
+  "rua_flow.services",
+  "rua_flow.viewer",
+  "freefall",
+  "freefall.capture",
+  "freefall.decide",
+  "freefall.providers",
+  "freefall.safety",
+]
+
+[tool.setuptools.package-dir]
+rua_flow = "rua_flow"
+freefall = "rua_flow/_vendor/freefall/src/freefall"
+
+[tool.setuptools.package-data]
+"rua_flow.viewer" = ["web/*"]

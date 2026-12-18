@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.DS_Store
+
+# Runtime logs, traces, overlays, and video caches
+logs/
+*.log
+*.pid
+*.trace/
+*.overlays/
+.video_cache/
+*.mp4
+*.tmp.*
+
+# Local secrets / env files
+.env
+*.env
+!.env.example
+*.key
+*.pem
+
+# Large model weights (symlinked locally, e.g. models/Valen-Decision-1.5-2B)
+models/
+
+# Local handover notes
+HANDOVER*.md

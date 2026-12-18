@@ -1,0 +1,14 @@
+# Core runtime dependencies for RUA-Flow (Python >= 3.11 required; see pyproject.toml).
+# Note: `rua_flow/_vendor/freefall` is vendored in-tree and loaded automatically from a repo checkout.
+httpx>=0.27
+numpy>=1.26
+Pillow>=10.0
+
+# Optional: needed when bridging to RoboDojo / XPolicyLab / HexaShell (`pip install -e ".[robodojo]"`)
+# PyYAML>=6.0
+# websockets>=12.0
+# msgpack>=1.0
+
+# Optional: local Valen-Decision-1.5-2B fast decider (`pip install -e ".[valen]"`)
+# torch>=2.2
+# transformers>=5.0

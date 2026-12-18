@@ -1,0 +1,15 @@
+RUA-Flow (Python package: rua_flow)
+Copyright 2026 RoboSova-Team / RUA-Flow Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components and integrations:
+- rua_flow/_vendor/freefall/: A trimmed subset of `walidboulanouar/freefall`
+  (commit 7709dd5), licensed under the MIT License
+  (see rua_flow/_vendor/freefall/LICENSE).
+- HexaShell (external runtime dependency, not bundled): Apache License 2.0.
+- RoboDojo (external simulation dependency, not bundled): see upstream terms.
+- Valen-Decision-1.5-2B (optional fast decider, weights not bundled):
+  compatible with Valen-Team/open-skydive `/v1/decisions` protocol.
+- TypeSafe System One / Jev (optional fast decider, not bundled):
+  external API requiring a user-supplied `TYPESAFE_API_KEY`.

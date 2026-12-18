@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RUA-Flow Replay</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="tb-left">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="5" r="2.2"></circle>
+          <path d="M9.8 6.4 5.5 10.5 4.2 15.5M14.2 6.4 18.5 10.5 19.8 15.5M8 20h8"></path>
+        </svg>
+      </span>
+      <span class="brand-name">RUA-Flow</span>
+      <span class="pill mono muted" id="topCount">—</span>
+    </div>
+    <nav class="seg" id="viewNav">
+      <button class="seg-btn active" data-view="replay">回放</button>
+      <button class="seg-btn" data-view="compare">对比</button>
+    </nav>
+    <div class="tb-right">
+      <button class="btn ghost sm" id="btnRefresh">刷新</button>
+      <button class="btn ghost sm icon" id="btnTheme" title="切换浅色 / 深色">☾</button>
+    </div>
+  </header>
+
+  <!-- VIEW 1: REPLAY -->
+  <main class="view active" id="view-replay">
+    <div class="replay-shell">
+      <aside class="rail">
+        <div class="rail-ctrl">
+          <select class="sel hidden" id="railBatch" aria-label="批次筛选"></select>
+          <div class="seg seg-sm" id="railFilter">
+            <button class="seg-btn active" data-rf="all">全部</button>
+            <button class="seg-btn" data-rf="ok">成功</button>
+            <button class="seg-btn" data-rf="fail">失败</button>
+          </div>
+        </div>
+        <div class="rail-list" id="runList">
+          <div class="empty">加载中…</div>
+        </div>
+      </aside>
+
+      <section class="workspace" id="workspace">
+        <div class="empty hero-empty" id="emptyState">暂无评测记录</div>
+
+        <div class="hidden" id="stageWrap">
+          <!-- Header + 5 KPIs + Latency Bar -->
+          <div class="card head-card">
+            <div class="head-row">
+              <div class="head-title-wrap">
+                <span class="badge" id="rpStatus">—</span>
+                <h1 class="head-title" id="rpTitle">—</h1>
+                <span class="pill mono" id="rpTracePill">—</span>
+                <span class="pill mono hidden" id="rpSpeedup">—</span>
+              </div>
+              <div class="head-sub muted" id="rpInst">—</div>
+            </div>
+            <div class="kpi-strip" id="rpKpis"></div>
+            <div class="lat-wrap">
+              <div class="lat-bar" id="rpLatBar"></div>
+              <div class="lat-legend" id="rpLatLegend"></div>
+            </div>
+          </div>
+
+          <!-- Videos + Overlay + Transport -->
+          <div class="card media-card">
+            <div class="card-hd">
+              <div class="hd-left">
+                <h2>多视角回放</h2>
+                <span class="pill mono" id="rpStepPill">Step 0 / 0</span>
+                <span class="pill mono" id="rpTurnPill">T—</span>
+              </div>
+              <div class="seg seg-sm" id="layoutGrp">
+                <button class="seg-btn active" data-layout="grid">均分</button>
+                <button class="seg-btn" data-layout="focus">主视角</button>
+              </div>
+            </div>
+
+            <div class="cam-stage layout-grid" id="camStage"></div>
+
+            <div class="transport">
+              <div class="tr-grp">
+                <button class="btn primary sm" id="btnPlay" title="播放 / 暂停 (Space)">▶ 播放</button>
+                <button class="btn ghost xs mono" id="btnPrevTurn" title="上一轮">⏮ 轮</button>
+                <button class="btn ghost xs mono" id="btnPrevStep" title="上一仿真步 (←)">-1 步</button>
+                <button class="btn ghost xs mono" id="btnNextStep" title="下一仿真步 (→)">+1 步</button>
+                <button class="btn ghost xs mono" id="btnNextTurn" title="下一轮">轮 ⏭</button>
+              </div>
+              <div class="seg seg-sm" id="modeGrp">
+                <button class="seg-btn active" data-mode="wall" title="按真实墙钟推进：思考 / 感知 / Valen 等待期间画面定格">墙钟</button>
+                <button class="seg-btn" data-mode="raw" title="原始 25 fps 仿真录屏（跳过所有等待）">25fps</button>
+              </div>
+              <select class="sel sel-xs mono" id="selSpeed" aria-label="倍速">
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+              </select>
+              <input class="scrub" id="scrub" type="range" min="0" max="1000" value="0" aria-label="播放进度" />
+              <span class="timecode mono" id="timecode">0.0 / 0.0s</span>
+            </div>
+
+            <div class="caption" id="rpCaption">
+              <span class="muted">等待播放或点击下方时间轴跳转</span>
+            </div>
+          </div>
+
+          <!-- Compact 4-Lane Gantt -->
+          <div class="card gantt-card">
+            <div class="card-hd">
+              <h2>时间轴</h2>
+              <div class="legend">
+                <span><i class="sw sw-percep"></i>感知</span>
+                <span><i class="sw sw-ttft"></i>思考/TTFT</span>
+                <span><i class="sw sw-stream"></i>流式</span>
+                <span><i class="sw sw-motion"></i>动作</span>
+                <span><i class="sw sw-fail"></i>失败</span>
+                <span><i class="sw sw-valen"></i>Valen</span>
+              </div>
+            </div>
+            <div class="gantt" id="gantt">
+              <div class="g-row"><div class="g-lbl muted">s</div><div class="g-lane g-axis" id="laneAxis"></div></div>
+              <div class="g-row"><div class="g-lbl">感知</div><div class="g-lane" id="lanePercep"></div></div>
+              <div class="g-row"><div class="g-lbl">Planner</div><div class="g-lane" id="lanePlan"></div></div>
+              <div class="g-row"><div class="g-lbl">执行</div><div class="g-lane" id="laneMotion"></div></div>
+              <div class="g-row"><div class="g-lbl">Valen</div><div class="g-lane" id="laneValen"></div></div>
+              <div class="playhead" id="playhead"></div>
+            </div>
+          </div>
+
+          <!-- 4-Tab Inspector -->
+          <div class="card insp-card" id="inspCard">
+            <div class="tabs" id="inspTabs">
+              <button class="tab active" data-tab="planner" id="tabPlanner">Planner I/O</button>
+              <button class="tab" data-tab="valen" id="tabValen">Valen (0)</button>
+              <button class="tab" data-tab="exec" id="tabExec">执行 (0)</button>
+              <button class="tab" data-tab="events" id="tabEvents">事件 (0)</button>
+            </div>
+
+            <div class="pane active" id="pane-planner">
+              <div class="io-shell">
+                <div class="turn-list" id="turnList"></div>
+                <div class="turn-detail" id="turnDetail"></div>
+              </div>
+            </div>
+
+            <div class="pane" id="pane-valen">
+              <div class="pill-row" id="valenPills"></div>
+              <div class="tbl-scroll">
+                <table class="tbl">
+                  <thead>
+                    <tr>
+                      <th>#</th><th>时间</th><th>轮</th><th>检查点</th><th>命令 / 声明</th>
+                      <th>分数 / 阈值</th><th>判定</th><th class="num">耗时</th><th>说明</th>
+                    </tr>
+                  </thead>
+                  <tbody id="valenBody"></tbody>
+                </table>
+              </div>
+              <div id="valenDetail"></div>
+            </div>
+
+            <div class="pane" id="pane-exec">
+              <div class="filter-row">
+                <div class="seg seg-sm" id="execFilter">
+                  <button class="seg-btn active" data-ef="all">全部</button>
+                  <button class="seg-btn" data-ef="fail">失败</button>
+                  <button class="seg-btn" data-ef="motion">动作</button>
+                  <button class="seg-btn" data-ef="percep">感知</button>
+                </div>
+                <input class="inp" id="execSearch" type="search" placeholder="搜索命令或摘要…" />
+              </div>
+              <div class="log-list" id="execList"></div>
+            </div>
+
+            <div class="pane" id="pane-events">
+              <div class="filter-row">
+                <select class="sel sel-xs mono" id="evKind"><option value="">全部类型</option></select>
+                <input class="inp" id="evSearch" type="search" placeholder="过滤 JSON…" />
+                <span class="muted small mono" id="evHint"></span>
+              </div>
+              <div class="log-list" id="evList"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- VIEW 2: COMPARE -->
+  <main class="view" id="view-compare">
+    <div class="cmp-wrap">
+      <div class="cmp-hd">
+        <h1>任务对比</h1>
+        <div class="cmp-ctrl">
+          <select class="sel sel-xs hidden" id="cmpBatch" aria-label="批次"></select>
+          <label class="chk"><input type="checkbox" id="chkBase" checked /><span>显示参考基线</span></label>
+        </div>
+      </div>
+
+      <div class="cmp-grid" id="cmpBars"></div>
+
+      <div class="card">
+        <div class="tbl-scroll tbl-full">
+          <table class="tbl tbl-hover">
+            <thead>
+              <tr>
+                <th>任务</th><th>配置</th><th>状态</th><th>I/O</th>
+                <th class="num">墙钟</th><th>vs 基线</th>
+                <th class="num">步数</th><th class="num">轮次</th>
+                <th class="num">TTFT p50</th><th class="num">e2e / motion Hz</th>
+              </tr>
+            </thead>
+            <tbody id="cmpBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div class="tip hidden" id="tip"></div>
+
+  <div class="lb hidden" id="lightbox" role="dialog" aria-modal="true">
+    <div class="lb-box">
+      <div class="lb-hd">
+        <span class="mono small" id="lbCap"></span>
+        <button class="btn ghost xs" id="lbClose">✕</button>
+      </div>
+      <img id="lbImg" alt="" />
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

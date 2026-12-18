@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="120" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e3a8a"/>
+      <stop offset="52%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wake" x1="19" y1="24" x2="59" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bfdbfe" stop-opacity="0.48"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#bfdbfe" stop-opacity="0.48"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#bg)"/>
+  <rect width="128" height="128" rx="30" fill="url(#sheen)"/>
+  <rect x="1" y="1" width="126" height="126" rx="29" stroke="#ffffff" stroke-opacity="0.22" stroke-width="2"/>
+  <path d="M33 24L23.5 34.5L46.5 64L23.5 93.5L33 104L64.5 64L33 24Z" fill="url(#wake)"/>
+  <path d="M57.5 28L48 38.5L65.5 59.5H84L57.5 28Z" fill="#ffffff"/>
+  <path d="M57.5 100L48 89.5L65.5 68.5H84L57.5 100Z" fill="#ffffff"/>
+  <rect x="89.5" y="57.5" width="13" height="13" rx="3.2" transform="rotate(45 96 64)" fill="#fde68a"/>
+</svg>
