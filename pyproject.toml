@@ -38,6 +38,7 @@ rua-flow = "rua_flow.cli:main"
 [tool.setuptools]
 packages = [
   "rua_flow",
+  "rua_flow.backends",
   "rua_flow.services",
   "rua_flow.viewer",
   "freefall",

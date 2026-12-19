@@ -1,4 +1,4 @@
-"""CLI entrypoint for headless RUA-Flow: doctor, serve, viewer."""
+"""CLI entrypoint for headless RUA-Flow: doctor, serve, bench, viewer."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 2
 
     ks = RobotKillSwitch()
-    backend = MockRobotBackend(ks, step_delay_s=args.step_delay)
+    backend = MockRobotBackend(ks, step_delay_s=args.step_delay, profile=args.profile)
     session = RUASession(
         backend,
         ks,
@@ -119,7 +119,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
     server.start_background()
-    print(f"[RUA-Flow] Headless mock API listening on {server.url}", flush=True)
+    print(f"[RUA-Flow] Headless mock API listening on {server.url} (profile={backend.profile.name})", flush=True)
     print(
         f"[RUA-Flow] mode={args.mode} provider={args.provider} decider={args.decider} "
         f"max_turns={session.max_turns} max_seconds={int(session.max_seconds)}",
@@ -132,6 +132,38 @@ def cmd_serve(args: argparse.Namespace) -> int:
         server.stop()
         session.close()
     return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    from .backends.runner import run_bench_episode
+
+    summary = run_bench_episode(
+        bench=args.bench,
+        task=args.task,
+        seed=args.seed,
+        sim_python=args.python or "",
+        env_file=args.env_file,
+        egl_device=args.egl,
+        split=args.split,
+        sim_socket=args.sim_socket,
+        max_root=args.max_root,
+        max_manifest=args.max_manifest,
+        max_arm=args.max_arm,
+        depth=not args.no_depth,
+        motion=args.motion,
+        sam3_url=args.sam3_url,
+        provider=args.provider,
+        decider=args.decider,
+        base_url=args.base_url,
+        reasoning_effort=args.reasoning_effort,
+        mode=args.mode,
+        max_turns=args.max_turns,
+        max_seconds=args.max_seconds,
+        out_dir=args.out_dir,
+        tag=args.tag,
+        label=args.label,
+    )
+    return 0 if summary.get("status") != "error" else 1
 
 
 def cmd_viewer(args: argparse.Namespace) -> int:
@@ -151,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("serve", help="Run standalone mock headless HTTP API")
     s.add_argument("--mock", action="store_true", help="Use offline mock tabletop robot")
+    s.add_argument("--profile", default=env_str("PROFILE", "robodojo"), help="Embodiment profile (robodojo, robotwin, libero, robocasa, ...)")
     s.add_argument("--host", default=env_str("HOST", "127.0.0.1"))
     s.add_argument("--port", type=int, default=int(env_str("PORT", "18765")))
     s.add_argument("--mode", choices=("live", "dry-run"), default=env_str("MODE", "live"))
@@ -162,6 +195,33 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max-seconds", type=float, default=None, help="Max planner seconds (default: $RUA_FLOW_MAX_SECONDS / $HEXASHELL_BUDGET_S / 5400)")
     s.add_argument("--step-delay", type=float, default=0.12)
     s.set_defaults(func=cmd_serve)
+
+    b = sub.add_parser("bench", help="Run a headless RUA-Flow episode on a HexaShell benchmark (libero, liberopro2, liberomax, robocasa, robotwin)")
+    b.add_argument("--bench", required=True, choices=("libero", "liberopro2", "liberomax", "robocasa", "robotwin"))
+    b.add_argument("--task", required=True, help="Benchmark task name (or case_id for liberomax)")
+    b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--python", default=None, help="Benchmark simulator Python executable (default: $HEXASHELL_<BENCH>_PYTHON)")
+    b.add_argument("--env-file", default=None, help="Shell env file exported into simulator server (default: $HEXASHELL_<BENCH>_ENV)")
+    b.add_argument("--egl", default=None, help="GPU index for EGL rendering (default: $HEXASHELL_EGL_DEVICE)")
+    b.add_argument("--split", default=None, help="RoboCasa split (pretrain50 or pretrain)")
+    b.add_argument("--sim-socket", default=None, help="Warm HexaShell simulator daemon unix socket")
+    b.add_argument("--max-root", default=None, help="LIBERO-MAX repo root (default: $HEXASHELL_LIBEROMAX_ROOT)")
+    b.add_argument("--max-manifest", default=None, help="Optional LIBERO-MAX manifest json path")
+    b.add_argument("--max-arm", default="control", choices=("control", "intervention"), help="LIBERO-MAX arm (default: control)")
+    b.add_argument("--no-depth", action="store_true", help="Disable depth rendering (for RGB-only RoboTwin/LIBERO-Pro 2.0)")
+    b.add_argument("--motion", default="v2", help="Motion speed profile for dual-arm RoboTwin (default: v2)")
+    b.add_argument("--sam3-url", default=env_str("SAM3_URL", "http://127.0.0.1:18300"))
+    b.add_argument("--provider", default=env_str("PROVIDER", "demo"))
+    b.add_argument("--decider", default=env_str("DECIDER", "robot-local"))
+    b.add_argument("--base-url", default=env_opt("BASE_URL"))
+    b.add_argument("--reasoning-effort", default=None)
+    b.add_argument("--mode", choices=("live", "dry-run"), default=env_str("MODE", "live"))
+    b.add_argument("--max-turns", type=int, default=40)
+    b.add_argument("--max-seconds", type=float, default=600.0)
+    b.add_argument("--out-dir", default=None, help="Output directory for summary, events, and traces")
+    b.add_argument("--tag", default=None, help="Artifact filename prefix inside --out-dir")
+    b.add_argument("--label", default=None, help="Summary label")
+    b.set_defaults(func=cmd_bench)
 
     v = sub.add_parser("viewer", help="Launch zero-dependency trajectory replay & compare server")
     v.add_argument("viewer_args", nargs=argparse.REMAINDER, help="Flags forwarded to rua_flow.viewer.server")

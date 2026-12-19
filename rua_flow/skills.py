@@ -1,8 +1,8 @@
-"""General closed-loop local tabletop manipulation skills for RUA-Flow.
+"""General closed-loop local manipulation skills and extensible SkillRegistry for RUA-Flow.
 
 Each skill executes a short sequence of primitive `goto` / `grip` / `refine` / `scan` / `wait`
 commands locally (zero extra Planner LLM round-trips), reusing the session's safety gate,
-KillSwitch, pre-pitch guard, IK fallback, and telemetry events. Zero privileged info is used:
+KillSwitch, EmbodimentProfile, IK fallback, and telemetry events. Zero privileged info is used:
 all decisions rely strictly on measured Things and proprioception.
 """
 
@@ -10,14 +10,70 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from .commands import RobotCommand
-from .perception import GRIPPER_MAX_SPAN_M, is_container_label, is_flat_surface_label, needs_refine
+from .perception import is_container_label, is_flat_surface_label, needs_refine
+from .profiles import EmbodimentProfile
 
 if TYPE_CHECKING:
     from .session import RUASession
 
+SkillHandler = Callable[["RUASession", RobotCommand], Awaitable[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class SkillSpec:
+    verb: str
+    handler: SkillHandler
+    require_dual_arm: bool = False
+    require_mobile_base: bool = False
+    description: str = ""
+
+
+class SkillRegistry:
+    """Extensible registry mapping skill verbs to capability-gated async handlers."""
+
+    def __init__(self) -> None:
+        self._specs: dict[str, SkillSpec] = {}
+
+    def register(
+        self,
+        verb: str,
+        handler: SkillHandler,
+        *,
+        require_dual_arm: bool = False,
+        require_mobile_base: bool = False,
+        description: str = "",
+    ) -> None:
+        key = verb.strip().lower()
+        self._specs[key] = SkillSpec(
+            verb=key,
+            handler=handler,
+            require_dual_arm=require_dual_arm,
+            require_mobile_base=require_mobile_base,
+            description=description,
+        )
+
+    def get(self, verb: str) -> SkillSpec | None:
+        return self._specs.get(verb.strip().lower())
+
+    def verbs(self) -> frozenset[str]:
+        return frozenset(self._specs.keys())
+
+    def is_supported(self, verb: str, profile: EmbodimentProfile) -> bool:
+        spec = self.get(verb)
+        if spec is None:
+            return False
+        if spec.require_dual_arm and not profile.has_dual_arm:
+            return False
+        if spec.require_mobile_base and not profile.has_mobile_base:
+            return False
+        return profile.supports_verb(spec.verb)
+
+
+DEFAULT_SKILL_REGISTRY = SkillRegistry()
 SKILL_VERBS = frozenset({"pick", "place", "handoff", "press", "push", "pour"})
 
 
@@ -44,37 +100,80 @@ def _arm_state(session: RUASession, arm: str) -> dict[str, Any]:
 
 
 def _table_z(session: RUASession) -> float:
+    if session.profile.table_z is not None:
+        return float(session.profile.table_z)
     return float(session.gate.policy.table_z)
 
 
-def _fmt_goto(arm: str, xyz: tuple[float, float, float], kw: dict[str, Any]) -> RobotCommand:
+def _floor_z(session: RUASession) -> float:
+    return float(session.gate.policy.floor_z)
+
+
+def _ceiling_z(session: RUASession) -> float:
+    return float(session.gate.policy.z_max)
+
+
+def _fmt_goto(
+    arm: str,
+    xyz: tuple[float, float, float],
+    kw: dict[str, Any],
+    *,
+    profile: EmbodimentProfile | None = None,
+) -> RobotCommand:
     rx, ry, rz = (round(float(v), 4) for v in xyz)
-    args: dict[str, Any] = {"arm": arm, "xyz": (rx, ry, rz), **kw}
-    parts = [f"goto {arm} {rx:.3f} {ry:.3f} {rz:.3f}"]
+    clean_kw = dict(kw)
+    if profile is not None:
+        if not profile.supports_contact_flag:
+            clean_kw.pop("contact", None)
+        if not profile.supports_path_mode:
+            clean_kw.pop("path", None)
+    args: dict[str, Any] = {"arm": arm, "xyz": (rx, ry, rz), **clean_kw}
+    prefix = "goto" if (profile is not None and profile.is_single_arm) else f"goto {arm}"
+    parts = [f"{prefix} {rx:.3f} {ry:.3f} {rz:.3f}"]
     for k in ("pitch", "yaw", "roll"):
-        if k in kw and kw[k] is not None:
-            parts.append(f"{k}={float(kw[k]):.0f}")
-    if kw.get("grip") is not None:
-        parts.append(f"grip={kw['grip']}")
-    if kw.get("gentle"):
+        if k in clean_kw and clean_kw[k] is not None:
+            parts.append(f"{k}={float(clean_kw[k]):.0f}")
+    if clean_kw.get("grip") is not None:
+        parts.append(f"grip={clean_kw['grip']}")
+    if clean_kw.get("gentle"):
         parts.append("gentle=true")
-    if kw.get("contact"):
+    if clean_kw.get("contact"):
         parts.append("contact=true")
-    if kw.get("path"):
-        parts.append(f"path={kw['path']}")
+    if clean_kw.get("path"):
+        parts.append(f"path={clean_kw['path']}")
     return RobotCommand("goto", args, " ".join(parts))
 
 
-def _fmt_goto_by(arm: str, dx: float, dy: float, dz: float, **kw: Any) -> RobotCommand:
-    args: dict[str, Any] = {"arm": arm, "by": (round(dx, 4), round(dy, 4), round(dz, 4)), **kw}
-    parts = [f"goto {arm} by {dx:.3f} {dy:.3f} {dz:.3f}"]
-    if kw.get("gentle"):
+def _fmt_goto_by(
+    arm: str,
+    dx: float,
+    dy: float,
+    dz: float,
+    *,
+    profile: EmbodimentProfile | None = None,
+    **kw: Any,
+) -> RobotCommand:
+    clean_kw = dict(kw)
+    if profile is not None:
+        if not profile.supports_contact_flag:
+            clean_kw.pop("contact", None)
+        if not profile.supports_path_mode:
+            clean_kw.pop("path", None)
+    args: dict[str, Any] = {"arm": arm, "by": (round(dx, 4), round(dy, 4), round(dz, 4)), **clean_kw}
+    prefix = "goto by" if (profile is not None and profile.is_single_arm) else f"goto {arm} by"
+    parts = [f"{prefix} {dx:.3f} {dy:.3f} {dz:.3f}"]
+    if clean_kw.get("gentle"):
         parts.append("gentle=true")
-    if kw.get("contact"):
+    if clean_kw.get("contact"):
         parts.append("contact=true")
-    if kw.get("grip") is not None:
-        parts.append(f"grip={kw['grip']}")
+    if clean_kw.get("grip") is not None:
+        parts.append(f"grip={clean_kw['grip']}")
     return RobotCommand("goto", args, " ".join(parts))
+
+
+def _fmt_grip(arm: str, opening: Any, *, profile: EmbodimentProfile | None = None) -> RobotCommand:
+    raw = f"grip {opening}" if (profile is not None and profile.is_single_arm) else f"grip {arm} {opening}"
+    return RobotCommand("grip", {"arm": arm, "opening": opening}, raw)
 
 
 def _reached_close(
@@ -110,6 +209,9 @@ async def _clear_idle_other_arm(
     session: RUASession, arm: str, target_xyz: tuple[float, float, float], min_sep_m: float = 0.20
 ) -> dict[str, Any] | None:
     """If the opposite arm is idle (not holding) and parked near `target_xyz`, slide it aside first."""
+    prof = session.profile
+    if not prof.has_dual_arm:
+        return None
     other = "right" if arm == "left" else "left"
     ost = _arm_state(session, other)
     if ost.get("holding") is True:
@@ -119,10 +221,12 @@ async def _clear_idle_other_arm(
         return None
     if _dist3(oat, target_xyz) >= min_sep_m and math.hypot(float(oat[0]) - target_xyz[0], float(oat[1]) - target_xyz[1]) >= min_sep_m:
         return None
-    cx = -0.32 if other == "left" else 0.32
-    cy = max(-0.32, min(-0.14, float(oat[1])))
-    cz = 0.96
-    res = await session.dispatch_command(_fmt_goto(other, (cx, cy, cz), {"pitch": 60.0}))
+    cx = float(prof.clear_x.get(other, -0.32 if other == "left" else 0.32))
+    yr = prof.clear_y_range or (-0.32, -0.14)
+    cy = max(yr[0], min(yr[1], float(oat[1])))
+    tz = _table_z(session)
+    cz = min(_ceiling_z(session) - 0.05, tz + prof.clear_z_above_table)
+    res = await session.dispatch_command(_fmt_goto(other, (cx, cy, cz), {"pitch": 60.0}, profile=prof))
     if _terminated(res):
         return res
     return None
@@ -185,23 +289,15 @@ async def execute_skill(session: RUASession, cmd: RobotCommand) -> dict[str, Any
             "interrupted": True,
             "abort_turn": True,
         }
+    spec = DEFAULT_SKILL_REGISTRY.get(cmd.verb)
+    if spec is None:
+        return _fail(f"unknown skill {cmd.verb!r}")
+    if not DEFAULT_SKILL_REGISTRY.is_supported(cmd.verb, session.profile):
+        return _fail(f"skill {cmd.verb!r} is not supported on {session.profile.name}")
     t0 = time.perf_counter()
     step0 = int(session.backend.state_snapshot().get("step") or 0)
     session.emit("skill.start", {"command": cmd.describe(), "verb": cmd.verb, "args": {k: str(v) for k, v in cmd.args.items()}})
-    if cmd.verb == "pick":
-        res = await _skill_pick(session, cmd)
-    elif cmd.verb == "place":
-        res = await _skill_place(session, cmd)
-    elif cmd.verb == "handoff":
-        res = await _skill_handoff(session, cmd)
-    elif cmd.verb == "press":
-        res = await _skill_press(session, cmd)
-    elif cmd.verb == "push":
-        res = await _skill_push(session, cmd)
-    elif cmd.verb == "pour":
-        res = await _skill_pour(session, cmd)
-    else:
-        res = _fail(f"unknown skill {cmd.verb!r}")
+    res = await spec.handler(session, cmd)
     step1 = int(session.backend.state_snapshot().get("step") or 0)
     ms = round((time.perf_counter() - t0) * 1000.0, 1)
     session.emit(
@@ -220,6 +316,7 @@ async def execute_skill(session: RUASession, cmd: RobotCommand) -> dict[str, Any
 
 
 async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
+    prof = session.profile
     arm = str(cmd.args["arm"])
     tz = _table_z(session)
     lift = float(cmd.args.get("lift", 0.12))
@@ -242,10 +339,13 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
     if thing is not None and "stale" in (thing.get("flags") or ()):
         return _fail(f"pick: @{ref} is stale; run `scan` first")
 
-    # Guard against grasping overly wide parent objects when narrower child subparts exist
-    if thing is not None and not is_container_label(str(thing.get("label") or "")):
+    # Guard against grasping overly wide objects (suggest subpart or rim_pick when supported)
+    max_span = float(prof.skill_max_width_m)
+    if thing is not None:
         sz = thing.get("size")
-        if sz and len(sz) >= 2 and min(float(sz[0]), float(sz[1])) > GRIPPER_MAX_SPAN_M:
+        t_lbl = str(thing.get("label") or "")
+        is_wide = bool(sz and len(sz) >= 2 and min(float(sz[0]), float(sz[1])) > max_span)
+        if is_wide and not is_container_label(t_lbl):
             tid = int(thing["id"])
             parts = [
                 t for t in (session.backend.state_snapshot().get("things") or ())
@@ -253,7 +353,18 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
             ]
             if parts:
                 p_hint = ", ".join(f"@T{p['id']}({p.get('label','part')})" for p in parts[:3])
-                return _fail(f"pick: @T{tid} is wider than 8.5cm gripper; pick a narrower subpart instead: {p_hint}")
+                return _fail(f"pick: @T{tid} is wider than {max_span*100:.1f}cm gripper; pick a narrower subpart instead: {p_hint}")
+            if prof.supports_rim_pick:
+                return _fail(f"pick: @T{tid} is wider than {max_span*100:.1f}cm gripper; use `rim_pick @T{tid}` or grasp a narrower part")
+        elif is_wide and is_container_label(t_lbl):
+            tid = int(thing["id"])
+            if prof.supports_rim_pick:
+                return _fail(f"pick: @T{tid} ({t_lbl}) is wider than {max_span*100:.1f}cm gripper; use `rim_pick @T{tid}` to pick it by its rim")
+            if prof.name != "robodojo":
+                return _fail(
+                    f"pick: @T{tid} ({t_lbl}) is wider than {max_span*100:.1f}cm gripper; "
+                    "grasp its rim/edge directly (offset by ~radius from center) using raw `goto` + `grip close`, and compensate for that offset when placing"
+                )
 
     # Optional automatic single-view wrist refine before grasping
     if thing is not None and do_refine and needs_refine(
@@ -273,16 +384,21 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
             return _fail(f"pick: @{ref} has no 3D center")
         tx, ty = float(c[0]), float(c[1])
         top_z = float(thing["top"]) if thing.get("top") is not None else float(c[2])
-        on_z = float(thing["on_z"]) if thing.get("on_z") is not None else tz
         sz = thing.get("size") or [0.04, 0.04, 0.04]
         h = float(sz[2]) if len(sz) >= 3 else 0.04
+        if thing.get("on_z") is not None:
+            on_z = float(thing["on_z"])
+        elif prof.table_z is not None:
+            on_z = float(prof.table_z)
+        else:
+            on_z = max(_floor_z(session), top_z - max(0.02, h))
         is_round = bool(thing.get("round"))
         is_thin = h < 0.012
         auto_yaw = float(thing["grip_yaw"]) if thing.get("grip_yaw") is not None else None
         lbl = f"@T{thing['id']}({thing.get('label','obj')})"
     elif "xyz" in cmd.args:
         tx, ty, top_z = (float(v) for v in cmd.args["xyz"])
-        on_z = tz
+        on_z = float(prof.table_z) if prof.table_z is not None else max(_floor_z(session), top_z - 0.05)
         raw_h = top_z - on_z
         h = max(0.02, raw_h)
         is_round = False
@@ -304,13 +420,15 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
         else:
             drop_below = min(0.035, 0.35 * h) if h >= 0.08 else min(0.020, 0.50 * h)
         grasp_z = top_z - drop_below
-    grasp_z = max(grasp_z, on_z + 0.015)
-    hover_z = min(0.995, max(top_z + 0.075, grasp_z + 0.06))
+    min_clear = 0.003 if (prof.name != "robodojo" and h < 0.045) else 0.015
+    grasp_floor = max(on_z + min_clear, _floor_z(session) + 0.005)
+    grasp_z = max(grasp_z, grasp_floor)
+    hover_cap = 0.995 if prof.name == "robodojo" else min(_ceiling_z(session) - 0.05, top_z + 0.22)
+    hover_z = min(hover_cap, max(top_z + 0.075, grasp_z + 0.06))
 
     yaw_arg = cmd.args.get("yaw", "auto")
     if yaw_arg == "auto":
         if base_pitch <= 45.0:
-            # Side grasps must approach from -y toward +y; backward/sideways PCA angles (e.g. 80/170 deg) fail IK.
             if auto_yaw is not None:
                 folded = ((auto_yaw + 90.0) % 180.0) - 90.0
                 base_yaw = folded if abs(folded) <= 35.0 else 0.0
@@ -338,22 +456,20 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
         pre_grip: Any = "open"
         if attempt == 1:
             if blocked_z is not None:
-                # Step just above the blocked height (e.g. basket floor/neighbor); allow extra margin for raw xyz
-                # targets (such as handoff relays where exact object height is not re-measured).
                 z_cap = top_z + (0.025 if thing is None else 0.004)
-                cur_z = max(on_z + 0.015, min(z_cap, max(grasp_z, blocked_z + 0.004)))
+                cur_z = max(grasp_floor, min(z_cap, max(grasp_z, blocked_z + 0.004)))
                 if min_w <= 0.055:
                     pre_grip = 0.78
             elif base_pitch <= 45.0:
-                cur_z = max(on_z + 0.015, grasp_z - 0.010)
+                cur_z = max(grasp_floor, grasp_z - 0.010)
             elif is_round or base_yaw is None:
-                cur_z = max(on_z + 0.015, grasp_z + 0.012 if "BLOCKED" in last_err else grasp_z - 0.008)
+                cur_z = max(grasp_floor, grasp_z + 0.012 if "BLOCKED" in last_err else grasp_z - 0.008)
         cur_pitch = base_pitch
 
         g_kw: dict[str, Any] = {"pitch": cur_pitch, "grip": pre_grip}
         if cur_yaw is not None:
             g_kw["yaw"] = cur_yaw
-        h_res = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), g_kw))
+        h_res = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), g_kw, profile=prof))
         if _terminated(h_res):
             return h_res
         if not _reached_close(session, arm, h_res, (tx, ty, hover_z), tol_m=0.018):
@@ -367,7 +483,7 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
         d_kw: dict[str, Any] = {"pitch": desc_pitch, "gentle": True}
         if cur_yaw is not None:
             d_kw["yaw"] = cur_yaw
-        d_res = await session.dispatch_command(_fmt_goto(arm, (tx, ty, cur_z), d_kw))
+        d_res = await session.dispatch_command(_fmt_goto(arm, (tx, ty, cur_z), d_kw, profile=prof))
         if _terminated(d_res):
             return d_res
         if not _reached_close(
@@ -378,11 +494,11 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
                 return _fail(f"pick {lbl} descent denied: {last_err}", res=d_res)
             if attempt == 0 and _is_blocked_res(d_res):
                 blocked_z = float((_arm_state(session, arm).get("at") or [tx, ty, cur_z])[2])
-                await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), {"pitch": desc_pitch, "grip": "open"}))
+                await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), {"pitch": desc_pitch, "grip": "open"}, profile=prof))
                 continue
             return _fail(f"pick {lbl} descent failed: {last_err}", res=d_res)
 
-        c_res = await session.dispatch_command(RobotCommand("grip", {"arm": arm, "opening": "close"}, f"grip {arm} close"))
+        c_res = await session.dispatch_command(_fmt_grip(arm, "close", profile=prof))
         if _terminated(c_res):
             return c_res
         st = _arm_state(session, arm)
@@ -398,7 +514,7 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
             for sid, (sx, sy, _) in list(session._stack_top_z.items()):
                 if math.hypot(sx - tx, sy - ty) <= 0.06:
                     session._stack_top_z.pop(sid, None)
-            l_res = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, lift, gentle=True))
+            l_res = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, lift, profile=prof, gentle=True))
             if _terminated(l_res):
                 return l_res
             st_after = _arm_state(session, arm)
@@ -419,7 +535,7 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
 
         last_err = str(c_res.get("summary") or "grip missed")
         if attempt == 0:
-            up_res = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), {"pitch": cur_pitch, "grip": "open"}))
+            up_res = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), {"pitch": cur_pitch, "grip": "open"}, profile=prof))
             if _terminated(up_res):
                 return up_res
             continue
@@ -428,6 +544,7 @@ async def _skill_pick(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
 
 
 async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
+    prof = session.profile
     arm = str(cmd.args["arm"])
     tz = _table_z(session)
     retract = float(cmd.args.get("retract", 0.10))
@@ -440,36 +557,39 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
     t_label = str(thing.get("label") or "") if thing is not None else ""
     is_flat = thing is not None and is_flat_surface_label(t_label)
     if is_flat and len(thing.get("views") or ()) <= 1:
-        # 1-view depth on flat mats/pads reads 1-2+ cm high; clamp near tabletop to avoid high drops.
         on_z = float(thing["on_z"]) if thing.get("on_z") is not None else tz
         surf_z = min(surf_z, on_z + 0.012)
     is_cont = thing is not None and is_container_label(t_label) and not is_flat
     dst_id = int(thing["id"]) if (thing is not None and thing.get("id") is not None) else None
     has_dz = "dz" in cmd.args and cmd.args["dz"] is not None
     if dst_id is not None and not is_cont and not is_flat and not has_dz and dst_id in session._stack_top_z:
-        # Planner re-referenced the base object after already stacking something on it before the next scan.
         surf_z = max(surf_z, session._stack_top_z[dst_id][2])
     hang_m = float(session._held_hang_m.get(arm, 0.03))
     above_m_held = float(session._held_above_m.get(arm, 0.02))
     if has_dz:
         release_z = surf_z + float(cmd.args["dz"])
     elif is_cont:
-        # Account for hanging length below the grasp point so tall items do not slam container floors/walls.
         release_z = surf_z + max(0.025, 0.45 * hang_m)
     else:
         release_z = surf_z + hang_m + 0.008
-    release_z = max(release_z, tz + 0.015)
+    rel_floor = (tz + 0.015) if prof.table_z is not None else (_floor_z(session) + 0.015)
+    release_z = max(release_z, rel_floor)
 
-    clr_err = await _clear_idle_other_arm(session, arm, (tx, ty, max(surf_z + 0.08, 0.90)))
+    base_carry_floor = 0.90 if prof.name == "robodojo" else (surf_z + prof.carry_clearance_m)
+    clr_err = await _clear_idle_other_arm(session, arm, (tx, ty, max(surf_z + 0.08, base_carry_floor)))
     if clr_err is not None:
         return clr_err
 
     st0 = _arm_state(session, arm)
-    cur_at = st0.get("at") or [tx, ty, 0.90]
+    cur_at = st0.get("at") or [tx, ty, base_carry_floor]
     cur_x, cur_y, cur_z = float(cur_at[0]), float(cur_at[1]), float(cur_at[2])
-    max_z = 1.05 if is_cont else 0.995
-    carry_z = min(max_z, max(cur_z, release_z + 0.05, surf_z + hang_m + 0.04, 0.90))
-    # Clear taller measured obstacles (e.g. open container lids, bottles) lying along the horizontal path.
+    if prof.name == "robodojo":
+        max_carry_z = 1.05 if is_cont else 0.995
+        obs_cap_z = 1.04
+    else:
+        max_carry_z = min(_ceiling_z(session) - 0.04, max(cur_z, surf_z) + prof.max_carry_above_surface_m)
+        obs_cap_z = max_carry_z
+    carry_z = min(max_carry_z, max(cur_z, release_z + 0.05, surf_z + hang_m + 0.04, base_carry_floor))
     obs_cleared = False
     for ot in (session.backend.state_snapshot().get("things") or ()):
         if "stale" in (ot.get("flags") or ()):
@@ -488,16 +608,16 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         osz = ot.get("size")
         rad = min(0.18, 0.5 * max(float(osz[0]), float(osz[1]))) if (osz and len(osz) >= 2) else 0.04
         if _seg_dist_2d(ox, oy, cur_x, cur_y, tx, ty) <= rad + 0.045 and otop_f > surf_z + 0.03:
-            need_z = min(1.04, otop_f + hang_m + 0.025)
+            need_z = min(obs_cap_z, otop_f + hang_m + 0.025)
             if need_z > carry_z:
                 carry_z = need_z
                 obs_cleared = True
     cur_p = float((st0.get("angles") or [60, 0, 0])[0])
     if cur_z < carry_z - 0.03:
-        if obs_cleared and carry_z > 0.96 and "pitch" not in cmd.args and cur_p >= 85.0:
-            up = await session.dispatch_command(_fmt_goto(arm, (cur_x, cur_y, carry_z), {"pitch": 60.0, "gentle": True}))
+        if prof.name == "robodojo" and obs_cleared and carry_z > 0.96 and "pitch" not in cmd.args and cur_p >= 85.0:
+            up = await session.dispatch_command(_fmt_goto(arm, (cur_x, cur_y, carry_z), {"pitch": 60.0, "gentle": True}, profile=prof))
         else:
-            up = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, carry_z - cur_z, gentle=True))
+            up = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, carry_z - cur_z, profile=prof, gentle=True))
         if _terminated(up):
             return up
 
@@ -508,12 +628,12 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         m_kw["pitch"] = float(cmd.args["pitch"])
     if "roll" in cmd.args:
         m_kw["roll"] = float(cmd.args["roll"])
-    if "pitch" not in m_kw and cur_p >= 85.0:
+    if prof.name == "robodojo" and "pitch" not in m_kw and cur_p >= 85.0:
         if (is_cont and surf_z > 0.92) or (obs_cleared and carry_z > 0.96):
             m_kw["pitch"] = 60.0
         elif surf_z + 0.03 <= 0.96:
             carry_z = min(carry_z, 0.96)
-    mv = await session.dispatch_command(_fmt_goto(arm, (tx, ty, carry_z), m_kw))
+    mv = await session.dispatch_command(_fmt_goto(arm, (tx, ty, carry_z), m_kw, profile=prof))
     if _terminated(mv):
         return mv
 
@@ -536,14 +656,17 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         if mv.get("status") == "deny":
             return _fail(f"place transport failed: {mv.get('summary')}", res=mv)
         now_at = _arm_state(session, arm).get("at") or [cur_x, cur_y, carry_z]
-        retry_z = min(1.04, max(carry_z + 0.05, float(now_at[2]) + 0.04, 0.99))
+        retry_floor = 0.99 if prof.name == "robodojo" else (carry_z + 0.05)
+        retry_z = min(obs_cap_z, max(carry_z + 0.05, float(now_at[2]) + 0.04, retry_floor))
         r_up = await session.dispatch_command(
-            _fmt_goto(arm, (float(now_at[0]), float(now_at[1]), retry_z), {"pitch": 60.0, "gentle": True})
+            _fmt_goto(arm, (float(now_at[0]), float(now_at[1]), retry_z), {"pitch": 60.0, "gentle": True}, profile=prof)
         )
         if _terminated(r_up):
             return r_up
-        r_kw = {**m_kw, "pitch": 60.0, "path": "swing"}
-        mv2 = await session.dispatch_command(_fmt_goto(arm, (tx, ty, retry_z), r_kw))
+        r_kw: dict[str, Any] = {**m_kw, "pitch": 60.0}
+        if prof.supports_path_mode:
+            r_kw["path"] = "swing"
+        mv2 = await session.dispatch_command(_fmt_goto(arm, (tx, ty, retry_z), r_kw, profile=prof))
         if _terminated(mv2):
             return mv2
         if not _transport_ok(mv2, retry_z):
@@ -554,9 +677,14 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         d_kw = {k: v for k, v in m_kw.items() if k != "pitch"}
         if "pitch" in cmd.args:
             d_kw["pitch"] = float(cmd.args["pitch"])
-        dn = await session.dispatch_command(_fmt_goto(arm, (tx, ty, release_z), d_kw))
+        dn = await session.dispatch_command(_fmt_goto(arm, (tx, ty, release_z), d_kw, profile=prof))
         if _terminated(dn):
             return dn
+        if dn.get("dropped"):
+            session._held_hang_m.pop(arm, None)
+            session._held_above_m.pop(arm, None)
+            session._held_pitch_deg.pop(arm, None)
+            return _fail(f"place: object slipped out during descent ({dn.get('summary')})", res=dn)
         if not _reached_close(session, arm, dn, (tx, ty, release_z), tol_m=0.015):
             st_dn = _arm_state(session, arm)
             at_dn = st_dn.get("at") or [tx, ty, release_z]
@@ -567,10 +695,10 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
             ok_surface = is_near_stop and xy_err <= 0.025 and (act_z - release_z) <= 0.025
             ok_cont_drop = is_cont and is_near_stop and xy_err <= 0.04 and (act_z - hang_m) <= surf_z + 0.015
             if not (ok_surface or ok_cont_drop):
-                await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, 0.03, gentle=True))
+                await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, 0.03, profile=prof, gentle=True))
                 return _fail(f"place blocked high (act_z={act_z:.3f} vs target {release_z:.3f}); still holding: {dn.get('summary')}", res=dn)
 
-    op = await session.dispatch_command(RobotCommand("grip", {"arm": arm, "opening": "open"}, f"grip {arm} open"))
+    op = await session.dispatch_command(_fmt_grip(arm, "open", profile=prof))
     session._held_hang_m.pop(arm, None)
     session._held_above_m.pop(arm, None)
     session._held_pitch_deg.pop(arm, None)
@@ -580,17 +708,19 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         session._stack_top_z[dst_id] = (tx, ty, max(surf_z, release_z + above_m_held))
 
     if retract > 0.005:
-        rt = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, retract))
+        rt = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, retract, profile=prof))
         if _terminated(rt):
             return rt
 
-    auto_clear = clear or (-0.14 <= tx <= 0.14 and ty <= 0.0)
+    xr = prof.center_clear_x_range
+    auto_clear = prof.has_dual_arm and (clear or (xr is not None and xr[0] <= tx <= xr[1] and ty <= 0.0))
     cleared_txt = ""
     if auto_clear:
-        cx = -0.30 if arm == "left" else 0.30
-        cy = max(-0.30, min(-0.12, ty))
-        cz = 0.95
-        cl = await session.dispatch_command(_fmt_goto(arm, (cx, cy, cz), {"pitch": 60.0}))
+        cx = float(prof.clear_x.get(arm, -0.30 if arm == "left" else 0.30))
+        yr = prof.clear_y_range or (-0.30, -0.12)
+        cy = max(yr[0], min(yr[1], ty))
+        cz = min(_ceiling_z(session) - 0.05, tz + prof.clear_z_above_table)
+        cl = await session.dispatch_command(_fmt_goto(arm, (cx, cy, cz), {"pitch": 60.0}, profile=prof))
         if _terminated(cl):
             return cl
         cleared_txt = f" (retracted clear to x={cx:.2f})"
@@ -603,15 +733,18 @@ async def _skill_place(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
 
 
 async def _skill_handoff(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
+    prof = session.profile
+    if not prof.has_dual_arm:
+        return _fail(f"handoff requires a dual-arm robot (not supported on {prof.name})")
     arm = str(cmd.args["arm"])
     other = "right" if arm == "left" else "left"
-    rx, ry = (float(cmd.args.get("x", -0.04)), float(cmd.args.get("y", -0.20)))
+    def_x, def_y = prof.handoff_xy or (-0.04, -0.20)
+    rx, ry = (float(cmd.args.get("x", def_x)), float(cmd.args.get("y", def_y)))
     tz = _table_z(session)
     p_args: dict[str, Any] = {"arm": arm, "xyz": (rx, ry, tz), "retract": 0.10, "clear": True}
     p_cmd = RobotCommand("place", p_args, f"place {arm} {rx:.3f} {ry:.3f} {tz:.3f} retract=0.10 clear=true")
     res = await _skill_place(session, p_cmd)
     if res.get("status") != "ok" and not _terminated(res) and "NOT executed" in str(res.get("summary") or ""):
-        # Retry once with neutral yaw=0 when current wrist yaw blocks center-zone IK.
         p_args2 = {**p_args, "yaw": 0.0}
         res = await _skill_place(session, RobotCommand("place", p_args2, f"place {arm} {rx:.3f} {ry:.3f} {tz:.3f} yaw=0 retract=0.10 clear=true"))
     if res.get("status") != "ok":
@@ -624,19 +757,26 @@ async def _skill_handoff(session: RUASession, cmd: RobotCommand) -> dict[str, An
 
 
 async def _skill_press(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
+    prof = session.profile
     arm = str(cmd.args["arm"])
     if _arm_state(session, arm).get("holding") is True:
         return _fail(f"press: {arm} arm is still holding an object; place/release it before pressing")
     explicit_depth = "depth" in cmd.args and cmd.args["depth"] is not None
     depth = float(cmd.args.get("depth", 0.014))
     times = max(1, min(10, int(cmd.args.get("times", 1))))
-    xyz, _, err = _resolve_target(session, {**cmd.args, "top": True})
+    xyz, thing, err = _resolve_target(session, {**cmd.args, "top": True})
     if err is not None or xyz is None:
         return _fail(f"press: {err}")
     tx, ty, top_z = xyz
-    tz = _table_z(session)
-    hover_z = min(0.99, top_z + 0.045)
-    press_floor = tz + 0.016
+    if thing is not None and thing.get("on_z") is not None:
+        base_z = float(thing["on_z"])
+    elif prof.table_z is not None:
+        base_z = float(prof.table_z)
+    else:
+        base_z = max(_floor_z(session), top_z - 0.05)
+    hover_cap = 0.99 if prof.name == "robodojo" else min(_ceiling_z(session) - 0.05, top_z + 0.15)
+    hover_z = min(hover_cap, top_z + 0.045)
+    press_floor = (base_z + 0.016) if prof.name == "robodojo" else max(_floor_z(session) + 0.005, base_z + 0.004)
     press_z = max(press_floor, top_z - depth)
 
     clr_err = await _clear_idle_other_arm(session, arm, (tx, ty, hover_z), min_sep_m=0.20)
@@ -644,12 +784,11 @@ async def _skill_press(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         return clr_err
 
     async def _abort_press(msg: str, res_obj: dict[str, Any]) -> dict[str, Any]:
-        # Re-open empty fist so false-positive `holding=True` does not block future presses or arm clearing.
         if not _terminated(res_obj):
-            await session.dispatch_command(RobotCommand("grip", {"arm": arm, "opening": "open"}, f"grip {arm} open"))
+            await session.dispatch_command(_fmt_grip(arm, "open", profile=prof))
         return _fail(msg, res=res_obj)
 
-    hv = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), {"pitch": 90.0, "grip": "close"}))
+    hv = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), {"pitch": 90.0, "grip": "close"}, profile=prof))
     if _terminated(hv):
         return hv
     if not _reached_close(session, arm, hv, (tx, ty, hover_z), tol_m=0.018, allow_blocked_tol_m=0.015):
@@ -661,7 +800,7 @@ async def _skill_press(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
     contact_hits = 0
     last_z = press_z
     for idx in range(times):
-        dn = await session.dispatch_command(_fmt_goto(arm, (tx, ty, press_z), {"pitch": press_p, "contact": True, "gentle": True}))
+        dn = await session.dispatch_command(_fmt_goto(arm, (tx, ty, press_z), {"pitch": press_p, "contact": True, "gentle": True}, profile=prof))
         if _terminated(dn):
             return dn
         if dn.get("status") == "deny":
@@ -673,7 +812,7 @@ async def _skill_press(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         if idx == 0:
             if not_exec:
                 probe_z = max(press_floor + 0.002, min(press_z + 0.010, top_z - 0.008))
-                dn2 = await session.dispatch_command(_fmt_goto(arm, (tx, ty, probe_z), {"pitch": press_p, "contact": True, "gentle": True}))
+                dn2 = await session.dispatch_command(_fmt_goto(arm, (tx, ty, probe_z), {"pitch": press_p, "contact": True, "gentle": True}, profile=prof))
                 if _terminated(dn2):
                     return dn2
                 if dn2.get("status") != "deny" and "NOT executed" not in str(dn2.get("summary") or ""):
@@ -681,25 +820,24 @@ async def _skill_press(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
                     act_at = _arm_state(session, arm).get("at") or [tx, ty, probe_z]
                     act_x, act_y, act_z = float(act_at[0]), float(act_at[1]), float(act_at[2])
                     press_z = max(press_floor, act_z - 0.004) if is_blk else probe_z
-                    hover_z = min(hover_z, max(act_z + 0.045, tz + 0.065))
+                    hover_z = min(hover_z, max(act_z + 0.045, base_z + 0.065))
                 else:
                     return await _abort_press(f"press failed after 0/{times}x: {dn2.get('summary')}", dn2)
             elif not explicit_depth and not is_blk and act_z > press_floor + 0.006:
                 probe_z = max(press_floor, act_z - 0.018)
-                dn2 = await session.dispatch_command(_fmt_goto(arm, (tx, ty, probe_z), {"pitch": press_p, "contact": True, "gentle": True}))
+                dn2 = await session.dispatch_command(_fmt_goto(arm, (tx, ty, probe_z), {"pitch": press_p, "contact": True, "gentle": True}, profile=prof))
                 if _terminated(dn2):
                     return dn2
                 if dn2.get("status") != "deny" and "NOT executed" not in str(dn2.get("summary") or ""):
                     is_blk = _is_blocked_res(dn2)
                     act_at = _arm_state(session, arm).get("at") or [tx, ty, probe_z]
                     act_x, act_y, act_z = float(act_at[0]), float(act_at[1]), float(act_at[2])
-                    # Calibrate 4mm past measured bottom-out (not min with deep probe_z) to avoid overdriving stops.
                     press_z = max(press_floor, act_z - 0.004) if is_blk else probe_z
-                    hover_z = min(hover_z, max(act_z + 0.045, tz + 0.065))
+                    hover_z = min(hover_z, max(act_z + 0.045, base_z + 0.065))
             elif is_blk:
                 press_z = max(press_floor, act_z - 0.004)
-                hover_z = min(hover_z, max(act_z + 0.045, tz + 0.065))
-        if math.hypot(act_x - tx, act_y - ty) > 0.08 or act_z < tz - 0.01 or (idx > 0 and not_exec):
+                hover_z = min(hover_z, max(act_z + 0.045, base_z + 0.065))
+        if math.hypot(act_x - tx, act_y - ty) > 0.08 or act_z < _floor_z(session) - 0.01 or (idx > 0 and not_exec):
             return await _abort_press(
                 f"press aborted after {done_n}/{times}x (at=({act_x:.3f},{act_y:.3f},{act_z:.3f})): {dn.get('summary')}",
                 dn,
@@ -710,7 +848,7 @@ async def _skill_press(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
         up_kw: dict[str, Any] = {"pitch": press_p}
         if idx == times - 1:
             up_kw["grip"] = "open"
-        up = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), up_kw))
+        up = await session.dispatch_command(_fmt_goto(arm, (tx, ty, hover_z), up_kw, profile=prof))
         if _terminated(up):
             return up
         done_n += 1
@@ -722,14 +860,21 @@ async def _skill_press(session: RUASession, cmd: RobotCommand) -> dict[str, Any]
 
 
 async def _skill_push(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
+    prof = session.profile
     arm = str(cmd.args["arm"])
-    xyz, _, err = _resolve_target(session, {**cmd.args, "top": False})
+    xyz, thing, err = _resolve_target(session, {**cmd.args, "top": False})
     if err is not None or xyz is None:
         return _fail(f"push: {err}")
-    x1, y1, _ = xyz
+    x1, y1, z1 = xyz
     x2, y2 = (float(cmd.args["to"][0]), float(cmd.args["to"][1]))
-    tz = _table_z(session)
-    pz = max(tz + 0.015, float(cmd.args.get("z", tz + 0.022)))
+    if thing is not None and thing.get("on_z") is not None:
+        base_z = float(thing["on_z"])
+    elif prof.table_z is not None:
+        base_z = float(prof.table_z)
+    else:
+        base_z = max(_floor_z(session), z1 - 0.03)
+    default_pz = (base_z + 0.022) if prof.table_z is not None else max(_floor_z(session) + 0.015, z1)
+    pz = max(base_z + 0.015, _floor_z(session) + 0.005, float(cmd.args.get("z", default_pz)))
     dx, dy = x2 - x1, y2 - y1
     dist = math.hypot(dx, dy)
     if dist < 0.01:
@@ -737,24 +882,25 @@ async def _skill_push(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
     ux, uy = dx / dist, dy / dist
     bx, by = x1 - 0.06 * ux, y1 - 0.06 * uy
 
-    hv = await session.dispatch_command(_fmt_goto(arm, (bx, by, pz + 0.07), {"pitch": 90.0, "grip": "close"}))
+    hv = await session.dispatch_command(_fmt_goto(arm, (bx, by, pz + 0.07), {"pitch": 90.0, "grip": "close"}, profile=prof))
     if _terminated(hv):
         return hv
     if not _reached_close(session, arm, hv, (bx, by, pz + 0.07), tol_m=0.018):
         return _fail(f"push approach failed: {hv.get('summary')}", res=hv)
-    dn = await session.dispatch_command(_fmt_goto(arm, (bx, by, pz), {"pitch": 90.0, "gentle": True}))
+    dn = await session.dispatch_command(_fmt_goto(arm, (bx, by, pz), {"pitch": 90.0, "gentle": True}, profile=prof))
     if _terminated(dn):
         return dn
-    ps = await session.dispatch_command(_fmt_goto(arm, (x2, y2, pz), {"pitch": 90.0, "contact": True, "gentle": True}))
+    ps = await session.dispatch_command(_fmt_goto(arm, (x2, y2, pz), {"pitch": 90.0, "contact": True, "gentle": True}, profile=prof))
     if _terminated(ps):
         return ps
-    up = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, 0.08))
+    up = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, 0.08, profile=prof))
     if _terminated(up):
         return up
     return {"status": "ok", "summary": f"Pushed from ({x1:.3f},{y1:.3f}) to ({x2:.3f},{y2:.3f}) with {arm}", "abort_turn": False}
 
 
 async def _skill_pour(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
+    prof = session.profile
     arm = str(cmd.args["arm"])
     st0 = _arm_state(session, arm)
     cur_p = float((st0.get("angles") or [15.0, 0.0, 0.0])[0])
@@ -776,34 +922,52 @@ async def _skill_pour(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
     if err is not None or xyz is None:
         return _fail(f"pour: {err}")
     tx, ty, top_z = xyz
-    tz = _table_z(session)
+    if thing is not None and thing.get("on_z") is not None:
+        base_z = float(thing["on_z"])
+    elif prof.table_z is not None:
+        base_z = float(prof.table_z)
+    else:
+        base_z = max(_floor_z(session), top_z - 0.12)
+    ceil_z = 1.05 if prof.name == "robodojo" else (_ceiling_z(session) - 0.05)
     p_g = float(session._held_pitch_deg.get(arm, cur_p if cur_p <= 55.0 else 20.0))
     pitch = float(cmd.args.get("pitch", max(10.0, min(28.0, p_g if p_g <= 50.0 else 20.0))))
     above_m = float(session._held_above_m.get(arm, 0.085))
     hang_m = float(session._held_hang_m.get(arm, 0.10))
     views = len(thing.get("views") or ()) if thing is not None else 2
-    spout_z = min(1.03, top_z + (0.065 if views >= 2 else 0.085))
+    spout_z = min(ceil_z - 0.02, top_z + (0.065 if views >= 2 else 0.085))
     body_r = 0.045
+    x_fwd = prof.pour_axis_convention == "arm_x_forward"
 
     def _hand_pose(r_deg: float, cur_spout_z: float) -> tuple[float, float, float]:
-        # Exact 3D Rodrigues rotation of the upright-at-grasp container axis around the pitched hand axis
-        # (yaw=0 -> forward +y, +pitch tips nose toward -z, +roll tips top toward +x).
-        # Anchors the spout directly over (tx, ty, cur_spout_z) while keeping vessel bottom+body clear of table.
         rr = math.radians(r_deg)
         pr = math.radians(pitch)
         pgr = math.radians(p_g)
-        bx = math.cos(pgr) * math.sin(rr)
-        by = math.cos(pgr) * math.cos(rr) * math.sin(pr) - math.sin(pgr) * math.cos(pr)
-        bz = math.cos(pgr) * math.cos(rr) * math.cos(pr) + math.sin(pgr) * math.sin(pr)
+        if x_fwd:
+            # ArmHost frame: yaw=0 -> forward +x, +pitch tips nose toward -z, +roll tips top (+z) toward -y.
+            bx = -math.sin(pgr) * math.cos(pr) + math.cos(pgr) * math.cos(rr) * math.sin(pr)
+            by = -math.cos(pgr) * math.sin(rr)
+            bz = math.sin(pgr) * math.sin(pr) + math.cos(pgr) * math.cos(rr) * math.cos(pr)
+            lat = abs(by)
+        else:
+            # RoboDojo frame: yaw=0 -> forward +y, +pitch tips nose toward -z, +roll tips top (+z) toward +x.
+            bx = math.cos(pgr) * math.sin(rr)
+            by = math.cos(pgr) * math.cos(rr) * math.sin(pr) - math.sin(pgr) * math.cos(pr)
+            bz = math.cos(pgr) * math.cos(rr) * math.cos(pr) + math.sin(pgr) * math.sin(pr)
+            lat = abs(bx)
         hx = tx - above_m * bx
         hy = ty - above_m * by
-        min_z = tz + hang_m * max(0.0, bz) + body_r * abs(bx) + 0.06
-        hz = min(1.05, max(cur_spout_z - above_m * bz, min_z))
+        min_z = base_z + hang_m * max(0.0, bz) + body_r * lat + 0.06
+        hz = min(ceil_z, max(cur_spout_z - above_m * bz, min_z))
         return (hx, hy, hz)
 
-    px0 = tx - sign * max(0.06, min(0.11, 0.80 * above_m))
-    py0 = ty + above_m * 0.20 * math.sin(math.radians(max(0.0, p_g)))
-    pz0 = min(1.05, max(spout_z + 0.02, tz + hang_m + 0.055))
+    stage_off = max(0.06, min(0.11, 0.80 * above_m))
+    if x_fwd:
+        px0 = tx - above_m * 0.20 * math.sin(math.radians(max(0.0, p_g)))
+        py0 = ty + sign * stage_off
+    else:
+        px0 = tx - sign * stage_off
+        py0 = ty + above_m * 0.20 * math.sin(math.radians(max(0.0, p_g)))
+    pz0 = min(ceil_z, max(spout_z + 0.02, base_z + hang_m + 0.055))
 
     async def _checked(stage: str, sub: RobotCommand) -> tuple[dict[str, Any], dict[str, Any] | None]:
         r = await session.dispatch_command(sub)
@@ -820,24 +984,23 @@ async def _skill_pour(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
         samp = 2 if steps >= 30 else 1
         return RobotCommand("wait", {"steps": steps, "sample": samp}, f"wait {steps} sample={samp}")
 
-    hv_xyz = (px0, py0, min(1.05, pz0 + 0.06))
-    hv, bad = await _checked("hover", _fmt_goto(arm, hv_xyz, {"pitch": pitch, "yaw": 0.0, "roll": 0.0, "gentle": True}))
+    hv_xyz = (px0, py0, min(ceil_z, pz0 + 0.06))
+    hv, bad = await _checked("hover", _fmt_goto(arm, hv_xyz, {"pitch": pitch, "yaw": 0.0, "roll": 0.0, "gentle": True}, profile=prof))
     if bad is not None:
         return bad
     if not _reached_close(session, arm, hv, hv_xyz, tol_m=0.022):
         return _fail(f"pour hover failed: {hv.get('summary')}", res=hv)
-    _, bad = await _checked("lower", _fmt_goto(arm, (px0, py0, pz0), {"pitch": pitch, "yaw": 0.0, "roll": 0.0, "gentle": True}))
+    _, bad = await _checked("lower", _fmt_goto(arm, (px0, py0, pz0), {"pitch": pitch, "yaw": 0.0, "roll": 0.0, "gentle": True}, profile=prof))
     if bad is not None:
         return bad
 
-    # Stage wrist roll smoothly while pivoting about the spout over (tx, ty, spout_z).
     final_roll = 0.0
     last_xyz = (px0, py0, pz0)
     cur_spout_z = spout_z
     for ang, pause in ((55.0, 0), (100.0, 12), (138.0, wait_steps)):
         r_ang = sign * ang
         tgt_xyz = _hand_pose(r_ang, cur_spout_z)
-        tr, bad = await _checked(f"tilt({r_ang:.0f})", _fmt_goto(arm, tgt_xyz, {"pitch": pitch, "yaw": 0.0, "roll": r_ang, "gentle": True}))
+        tr, bad = await _checked(f"tilt({r_ang:.0f})", _fmt_goto(arm, tgt_xyz, {"pitch": pitch, "yaw": 0.0, "roll": r_ang, "gentle": True}, profile=prof))
         if bad is not None:
             return bad
         cur_roll = float((_arm_state(session, arm).get("angles") or [pitch, 0.0, r_ang])[2])
@@ -849,7 +1012,7 @@ async def _skill_pour(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
                     return bad
             break
         if _is_blocked_res(tr):
-            cur_spout_z = min(1.04, cur_spout_z + 0.025)
+            cur_spout_z = min(ceil_z - 0.01, cur_spout_z + 0.025)
         last_xyz = tgt_xyz
         if pause > 0:
             _, bad = await _checked(f"wait({pause})", _wait_cmd(pause))
@@ -860,11 +1023,20 @@ async def _skill_pour(session: RUASession, cmd: RobotCommand) -> dict[str, Any]:
         if abs(final_roll) <= abs(r_back) + 5.0 and r_back != 0.0:
             continue
         bx_u, by_u, bz_u = (px0, py0, pz0) if r_back == 0.0 else _hand_pose(r_back, cur_spout_z)
-        bz_u = min(1.05, max(bz_u, last_xyz[2] - 0.04))
-        bk = await session.dispatch_command(_fmt_goto(arm, (bx_u, by_u, bz_u), {"pitch": pitch, "yaw": 0.0, "roll": r_back, "gentle": True}))
+        bz_u = min(ceil_z, max(bz_u, last_xyz[2] - 0.04))
+        bk = await session.dispatch_command(_fmt_goto(arm, (bx_u, by_u, bz_u), {"pitch": pitch, "yaw": 0.0, "roll": r_back, "gentle": True}, profile=prof))
         if _terminated(bk):
             return bk
-    up = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, 0.07, gentle=True))
+    up = await session.dispatch_command(_fmt_goto_by(arm, 0.0, 0.0, 0.07, profile=prof, gentle=True))
     if _terminated(up):
         return up
     return {"status": "ok", "summary": f"Poured into ({tx:.3f},{ty:.3f}) with {arm} (roll={final_roll:.0f}, wait={wait_steps})", "abort_turn": False}
+
+
+DEFAULT_SKILL_REGISTRY.register("pick", _skill_pick, description="Closed-loop pick with hover, descent, grasp, retry, lift")
+DEFAULT_SKILL_REGISTRY.register("place", _skill_place, description="Closed-loop place with obstacle clearance, transport, release, retract")
+DEFAULT_SKILL_REGISTRY.register("handoff", _skill_handoff, require_dual_arm=True, description="Dual-arm relay via shared center")
+DEFAULT_SKILL_REGISTRY.register("press", _skill_press, description="Closed-loop button/key press with contact calibration")
+DEFAULT_SKILL_REGISTRY.register("push", _skill_push, description="Closed-loop tabletop push from start to destination")
+DEFAULT_SKILL_REGISTRY.register("pour", _skill_pour, description="Closed-loop spout-pivoting wrist-roll pour")
+SKILL_VERBS = DEFAULT_SKILL_REGISTRY.verbs()

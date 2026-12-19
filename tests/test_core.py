@@ -32,12 +32,16 @@ def test_planner_defaults_and_reasoning_effort() -> None:
         "RUA_FLOW_MAX_SECONDS",
         "HEXASHELL_BUDGET_S",
         "RUA_FLOW_REASONING_EFFORT",
+        "RUA_FLOW_KV_MAX_TURNS",
+        "RUA_FLOW_MAX_REASONING_SECONDS",
     )
     saved = {k: os.environ.pop(k, None) for k in keys}
     try:
         pc = PlannerConfig()
         assert pc.max_turns == 100, pc.max_turns
         assert pc.max_seconds == 5400.0, pc.max_seconds
+        assert pc.kv_max_turns == 32, pc.kv_max_turns
+        assert pc.max_reasoning_seconds == 60.0, pc.max_reasoning_seconds
 
         os.environ["HEXASHELL_MAX_TURNS"] = "42"
         os.environ["HEXASHELL_BUDGET_S"] = "1800"
@@ -263,11 +267,15 @@ def test_perception_kv_and_optimizations() -> None:
     som = render_som_overlay(rgb, [{"id": 1, "box": [30, 20, 70, 60], "pixels": mask, "color": "yellow"}], title="test")
     assert som.shape == (120, 160, 3)
 
-    # 3. scan / refine command parsing
+    # 3. scan / refine command parsing (including <=8 query cap & dedup)
     sc = parse_line('scan "bottle" "dustbin"')
     assert isinstance(sc, RobotCommand) and sc.verb == "scan" and sc.args["queries"] == ["bottle", "dustbin"]
     sc_empty = parse_line("scan")
     assert isinstance(sc_empty, RobotCommand) and sc_empty.verb == "scan" and sc_empty.args["queries"] == []
+    sc_many = parse_line('scan "nut" "bolt" "nut" ' + " ".join(f'"c{i}"' for i in range(20)))
+    assert isinstance(sc_many, RobotCommand) and sc_many.verb == "scan"
+    assert len(sc_many.args["queries"]) == 8 and sc_many.args["queries"][:3] == ["nut", "bolt", "c0"], sc_many.args
+    assert sc_many.args.get("truncated_from") == 23 and len(sc_many.describe()) < 160, sc_many
     rf = parse_line("refine @T4")
     assert isinstance(rf, RobotCommand) and rf.verb == "refine" and rf.args["target"] == "@T4"
 
@@ -717,8 +725,10 @@ def test_command_grammar_perception_and_planner_retries() -> None:
                 self.calls += 1
                 self.last_usage = {"prompt_tokens": 100, "completion_tokens": 10}
                 if self.calls == 1:
-                    yield 'ask "what digit is this?"\n'
+                    yield 'ask "what digit is this?"\n' + 'scan "' + ("x" * 2000) + "\n"
                 elif self.calls == 2:
+                    last_u = str(messages[-1].content)
+                    assert "SYNTAX ERROR:" in last_u and "... (2006 chars)" in last_u and len(last_u) < 1200, (len(last_u), last_u[:300])
                     self.last_usage["finish_reason"] = "length"
                     yield "goto left @"  # truncated syntax error
                 elif self.calls == 3:
@@ -784,8 +794,16 @@ def test_command_grammar_perception_and_planner_retries() -> None:
         )
         assert res_kv.status == "done" and max_msgs_seen == 2 + 28 * 2 + 1, (res_kv, max_msgs_seen)
 
-        # model_terminated=False mirrors native simulator early-stop without injecting an extra ENV CHECK recheck
+        # model_terminated=False with spec_done_recheck=True nudges when auto-stop simulator is still running
         session.model_terminated = False
+        session.spec_done_recheck = True
+        session._turn_mutating_count = 0
+        session._turn_percep_count = 0
+        session._total_mutating_count = 3
+        d_nudge = session.call_sync(session.dispatch_command(parse_line('done "finished"')), timeout=5.0)
+        assert d_nudge["status"] == "recheck" and d_nudge["verified"] is False and "AUTO-STOP CHECK" in d_nudge.get("recheck_msg", ""), d_nudge
+
+        # model_terminated=False with spec_done_recheck=False accepts done immediately
         session.spec_done_recheck = False
         d_env = session.call_sync(session.dispatch_command(parse_line('done "finished"')), timeout=5.0)
         assert d_env["status"] == "done" and d_env["verified"] is True, d_env
@@ -1584,6 +1602,281 @@ def test_release_polish_and_thin_pick() -> None:
         session.close()
 
 
+def test_multi_embodiment_profiles_skills_and_bench_backend() -> None:
+    import types
+    import numpy as np
+    from rua_flow.backends.hexashell_bench import HexaShellBenchBackend
+    from rua_flow.backends.runner import run_bench_episode
+    from rua_flow.planner import build_compact_delta, build_sparse_system_prompt
+    from rua_flow.profiles import get_profile, list_profiles
+    from rua_flow.skills import DEFAULT_SKILL_REGISTRY
+
+    # 1. Profile registry & capability contracts
+    profs = list_profiles()
+    for name in ("robodojo", "robotwin", "libero", "liberopro2", "liberomax", "robocasa"):
+        assert name in profs, profs
+    p_rd = get_profile("robodojo")
+    p_lib = get_profile("libero")
+    p_casa = get_profile("robocasa")
+    p_twin = get_profile("robotwin")
+
+    assert p_rd.has_dual_arm and not p_rd.has_mobile_base and not p_rd.env_terminated
+    assert p_lib.is_single_arm and p_lib.table_z == 0.0 and p_lib.supports_arc and not p_lib.supports_light_grip
+    assert p_casa.is_single_arm and p_casa.has_mobile_base and p_casa.supports_rim_pick and p_casa.supports_push_arc and p_casa.supports_light_grip
+    assert p_twin.has_dual_arm and p_twin.env_terminated
+
+    # Camera alias non-collision: RoboDojo `left` -> `left_wrist`, RoboCasa `left` -> `left`!
+    assert p_rd.resolve_cam("left") == "left_wrist"
+    assert p_casa.resolve_cam("left") == "left"
+    assert p_casa.resolve_cam("right") == "right"
+    assert p_lib.resolve_cam("head") == "agentview"
+
+    # 2. Profile-aware command parsing & capability rejection
+    c_lib_pick = parse_line("pick @T1", profile=p_lib)
+    assert isinstance(c_lib_pick, RobotCommand) and c_lib_pick.args["arm"] == "arm" and c_lib_pick.args["ref"] == "T1", c_lib_pick
+    c_lib_goto = parse_line("goto 0.42 0.05 0.08 pitch=90 speed=0.12", profile=p_lib)
+    assert isinstance(c_lib_goto, RobotCommand) and c_lib_goto.args["arm"] == "arm" and c_lib_goto.args["speed"] == 0.12
+    c_lib_arc = parse_line("arc 0.40 0.10 0.15 angle=45 axis=0,0,1", profile=p_lib)
+    assert isinstance(c_lib_arc, RobotCommand) and c_lib_arc.verb == "arc" and c_lib_arc.args["angle"] == 45.0
+    assert isinstance(parse_line("handoff arm", profile=p_lib), Rejected)
+    assert isinstance(parse_line("drive forward=0.3", profile=p_lib), Rejected)
+    assert isinstance(parse_line("grip light", profile=p_lib), Rejected)
+    assert isinstance(parse_line("rim_pick @T1", profile=p_rd), Rejected)
+
+    c_casa_drive = parse_line("drive forward=0.4 left=-0.1 turn=30", profile=p_casa)
+    assert isinstance(c_casa_drive, RobotCommand) and c_casa_drive.args["forward"] == 0.4 and c_casa_drive.args["turn"] == 30.0
+    c_casa_to = parse_line("drive to=@T1 heading=90", profile=p_casa)
+    assert isinstance(c_casa_to, RobotCommand) and c_casa_to.args["to"] == "@T1" and c_casa_to.args["heading"] == 90.0
+    c_casa_light = parse_line("grip light", profile=p_casa)
+    assert isinstance(c_casa_light, RobotCommand) and c_casa_light.args["opening"] == "light"
+    c_casa_push_arc = parse_line("push_arc 0.5 0.2 1.1 angle=-60 press=0.03 tilt=20", profile=p_casa)
+    assert isinstance(c_casa_push_arc, RobotCommand) and c_casa_push_arc.verb == "push_arc"
+    c_casa_rim = parse_line("rim_pick @T5 pitch=45 inset=0.012 lift=0.10", profile=p_casa)
+    assert isinstance(c_casa_rim, RobotCommand) and c_casa_rim.verb == "rim_pick" and c_casa_rim.args["ref"] == "T5"
+    c_casa_look = parse_line("look left", profile=p_casa)
+    assert isinstance(c_casa_look, RobotCommand) and c_casa_look.args["cams"] == "left"
+
+    # 3. Profile-aware prompts & SkillRegistry capability gating
+    assert DEFAULT_SKILL_REGISTRY.is_supported("handoff", p_rd) is True
+    assert DEFAULT_SKILL_REGISTRY.is_supported("handoff", p_lib) is False
+    assert DEFAULT_SKILL_REGISTRY.is_supported("pick", p_lib) is True
+
+    pr_lib = build_sparse_system_prompt(profile=p_lib, model_terminated=False)
+    assert "agentview" in pr_lib and "arc " in pr_lib and "handoff" not in pr_lib and "drive " not in pr_lib, pr_lib[:400]
+    pr_casa = build_sparse_system_prompt(profile=p_casa, model_terminated=False)
+    assert "drive " in pr_casa and "rim_pick " in pr_casa and "push_arc " in pr_casa and "grip light" in pr_casa, pr_casa[:600]
+
+    delta_casa = build_compact_delta(
+        turn=1,
+        state={"step": 0, "step_limit": 500, "arms": {"arm": {"at": [0.3, 0.0, 1.1], "angles": [90, 0, 0], "gripper": 1.0}}, "base": [0.1, -0.2], "heading": 15.0},
+        prev_results=(),
+        dropped_cmds=0,
+        scene_text="(none)",
+        include_scene=True,
+        new_notes=(),
+        image_labels=("left(512x512)",),
+        profile=p_casa,
+    )
+    assert "base=(0.100,-0.200) hdg=15°" in delta_casa and "drive/arc/push_arc/rim_pick" in delta_casa, delta_casa
+
+    # 4. Generalized skills on LIBERO mock (table_z = 0.0m, single arm!)
+    ks_lib = RobotKillSwitch()
+    be_lib = MockRobotBackend(ks_lib, step_delay_s=0.0, profile="libero")
+    sess_lib = RUASession(be_lib, ks_lib, mode="live")
+    sess_lib.decider = make_decider("robot-local", sess_lib.ff_config)
+    try:
+        assert sess_lib.model_terminated is True
+        saved_mt = os.environ.get("RUA_FLOW_MODEL_TERMINATED")
+        try:
+            os.environ["RUA_FLOW_MODEL_TERMINATED"] = "0"
+            sess_lib_auto = RUASession(be_lib, RobotKillSwitch(), mode="live")
+            try:
+                assert sess_lib_auto.model_terminated is False
+            finally:
+                sess_lib_auto.close()
+        finally:
+            if saved_mt is None:
+                os.environ.pop("RUA_FLOW_MODEL_TERMINATED", None)
+            else:
+                os.environ["RUA_FLOW_MODEL_TERMINATED"] = saved_mt
+        assert sess_lib.gate.policy.floor_z == -0.05
+        sc = be_lib.scan_scene(["red block", "green cup", "tray"])
+        assert sc["ok"] and len(sc["measured_ids"]) >= 2, sc
+        # Pick & place near z=0.0 (would have been denied/clamped by old table_z=0.765 hardcoding!)
+        r_pk = sess_lib.call_sync(sess_lib.dispatch_command(parse_line("pick @T1", profile=p_lib)), timeout=10.0)
+        assert r_pk["status"] == "ok", r_pk
+        assert be_lib.state_snapshot()["arms"]["arm"]["holding"] is True
+        r_pl = sess_lib.call_sync(sess_lib.dispatch_command(parse_line("place @T4", profile=p_lib)), timeout=10.0)
+        assert r_pl["status"] == "ok", r_pl
+        assert be_lib.state_snapshot()["arms"]["arm"]["holding"] is False
+        # Press & push near z=0.0
+        r_pr = sess_lib.call_sync(sess_lib.dispatch_command(parse_line("press @T1", profile=p_lib)), timeout=10.0)
+        assert r_pr["status"] == "ok", r_pr
+        r_pu = sess_lib.call_sync(sess_lib.dispatch_command(parse_line("push @T1 to 0.50 0.05", profile=p_lib)), timeout=10.0)
+        assert r_pu["status"] == "ok", r_pu
+        # Pour using arm_x_forward kinematics
+        r_pk3 = sess_lib.call_sync(sess_lib.dispatch_command(parse_line("pick @T3 pitch=20", profile=p_lib)), timeout=10.0)
+        assert r_pk3["status"] == "ok", r_pk3
+        r_pour = sess_lib.call_sync(sess_lib.dispatch_command(parse_line("pour @T4 wait=15", profile=p_lib)), timeout=10.0)
+        assert r_pour["status"] == "ok", r_pour
+        # Verify planner images use agentview (not head)
+        imgs_lib = sess_lib._planner_images()
+        assert imgs_lib and any("agentview" in (f.label or "") or "som:" in (f.label or "") for f in imgs_lib), [f.label for f in imgs_lib]
+    finally:
+        sess_lib.close()
+
+    # 5. Generalized skills + drive/rim_pick/arc/push_arc on RoboCasa mock (mobile base, no XY bounds)
+    ks_casa = RobotKillSwitch()
+    be_casa = MockRobotBackend(ks_casa, step_delay_s=0.0, profile="robocasa")
+    sess_casa = RUASession(be_casa, ks_casa, mode="live")
+    sess_casa.decider = make_decider("robot-local", sess_casa.ff_config)
+    try:
+        sc_c = be_casa.scan_scene(["ceramic bowl", "tray"])
+        assert sc_c["ok"], sc_c
+        # Wide bowl triggers rim_pick suggestion on normal pick
+        r_wide = sess_casa.call_sync(sess_casa.dispatch_command(parse_line("pick @T5", profile=p_casa)), timeout=10.0)
+        assert r_wide["status"] == "failed" and "rim_pick" in r_wide["summary"], r_wide
+        # Drive across multi-meter kitchen (unbounded XY!)
+        r_drv = sess_casa.call_sync(sess_casa.dispatch_command(parse_line("drive forward=1.2 left=-0.3 turn=20", profile=p_casa)), timeout=10.0)
+        assert r_drv["status"] == "ok", r_drv
+        assert be_casa.state_snapshot()["base"][0] > 1.0
+        # rim_pick + arc + push_arc
+        r_rim = sess_casa.call_sync(sess_casa.dispatch_command(parse_line("rim_pick @T5 lift=0.08", profile=p_casa)), timeout=10.0)
+        assert r_rim["status"] == "ok" and be_casa.state_snapshot()["arms"]["arm"]["holding"] is True, r_rim
+        r_arc = sess_casa.call_sync(sess_casa.dispatch_command(parse_line("arc 0.40 0.0 1.00 angle=35", profile=p_casa)), timeout=10.0)
+        assert r_arc["status"] == "ok", r_arc
+        r_pa = sess_casa.call_sync(sess_casa.dispatch_command(parse_line("push_arc 0.40 0.0 1.00 angle=-45", profile=p_casa)), timeout=10.0)
+        assert r_pa["status"] == "ok", r_pa
+        # Overview images include BOTH `left` (or SoM) and `right`
+        imgs_casa = sess_casa._planner_images()
+        lbls_casa = [f.label or "" for f in imgs_casa]
+        assert any("right" in l for l in lbls_casa) and any(("left" in l or "som:" in l) for l in lbls_casa), lbls_casa
+    finally:
+        sess_casa.close()
+
+    # 6. HexaShellBenchBackend unit test with fake CasaSession / CasaHost (including Stop verdict)
+    saved_mods = {k: sys.modules.get(k) for k in ("hexashell", "hexashell.kernel", "hexashell.kernel.host")}
+    try:
+        pkg_hs = types.ModuleType("hexashell")
+        pkg_k = types.ModuleType("hexashell.kernel")
+        mod_h = types.ModuleType("hexashell.kernel.host")
+        CallFailedCls = type("CallFailed", (Exception,), {"__init__": lambda self, kind, text: (Exception.__init__(self, text), setattr(self, "kind", kind), setattr(self, "text", text)) and None})
+        StopCls = type("Stop", (Exception,), {})
+        mod_h.CallFailed = CallFailedCls
+        mod_h.Stop = StopCls
+        sys.modules["hexashell"] = pkg_hs
+        sys.modules["hexashell.kernel"] = pkg_k
+        sys.modules["hexashell.kernel.host"] = mod_h
+
+        img = np.full((64, 64, 3), 80, dtype=np.uint8)
+        calls_seen: list[tuple[str, tuple, dict]] = []
+
+        class _FakeCasaHost:
+            def __init__(self) -> None:
+                self.scene = object()
+                self.dropped = False
+                self.holding = False
+                self.at = [0.35, 0.0, 1.05]
+                self.base = [0.0, 0.0]
+                self.heading = 0.0
+                self._th = types.SimpleNamespace(
+                    id=1, label="bowl", found=True, center_xyz=(0.55, 0.0, 0.93), top=0.96, on_z=0.90,
+                    size=(0.14, 0.14, 0.06), grip_yaw=0.0, on="counter", round=True, views=["left", "right"],
+                    err_mm=2.0, warning=None, masks={}, step=0,
+                )
+
+            def _state(self):
+                return types.SimpleNamespace(
+                    step=sess_fake.step, step_limit=500, at=tuple(self.at), angles=(90.0, 0.0, 0.0),
+                    gripper=0.25 if self.holding else 1.0, width_m=0.02 if self.holding else 0.08,
+                    holding=self.holding, base=tuple(self.base), heading=self.heading,
+                )
+
+            def _things(self):
+                return [self._th]
+
+            def pictures(self):
+                return {"left": img, "right": img, "wrist": img}
+
+        class _FakeCasaSession:
+            def __init__(self) -> None:
+                self.step = 0
+                self.step_limit = 500
+                self.over = False
+                self.perception = True
+                self.instruction = "Close the fridge door"
+                self.facts = {}
+                self.host = None
+                self.verdict = None
+                self.closed = False
+
+            def open(self, settings, rec, attach):
+                self.host = _FakeCasaHost()
+
+            def frames(self):
+                return self.host.pictures()
+
+            def dispatch(self, name, args, kwargs):
+                calls_seen.append((name, args, kwargs))
+                self.step += 5
+                if name == "drive":
+                    self.host.base[0] += float(kwargs.get("forward", 0.0))
+                    return types.SimpleNamespace(reached=True, blocked=False, err_mm=1.0, __str__=lambda s: "Drive: ok")
+                if name == "goto":
+                    self.host.at = list(kwargs["xyz"])
+                    return types.SimpleNamespace(ok=True, reached=True, moved=True, blocked=False, err_mm=0.5, __str__=lambda s: "Move: ok")
+                if name == "rim_pick":
+                    self.host.holding = True
+                    return types.SimpleNamespace(ok=True, executed=True, holding=True, width_m=0.02, top=0.96, on_z=0.90, __str__=lambda s: "RimPick: ok")
+                if name == "push_arc":
+                    self.over = True
+                    self.verdict = {"success": True, "step": self.step, "step_limit": 500}
+                    raise StopCls("the environment reports SUCCESS: the task is complete")
+                if name == "find":
+                    return [types.SimpleNamespace(id=1, label="bowl", score=0.95, robot_share=0.0, box=[10, 10, 40, 40], centroid=(25, 25), area=900, pixels=None)]
+                if name == "measure":
+                    return self.host._th
+                return types.SimpleNamespace(ok=True, __str__=lambda s: f"{name}: ok")
+
+            def conclude(self, timeout_s):
+                return self.verdict or {"success": False, "step": self.step, "step_limit": 500}
+
+            def close(self):
+                self.closed = True
+
+        sess_fake = _FakeCasaSession()
+        ks_b = RobotKillSwitch()
+        be_b = HexaShellBenchBackend(ks_b, bench="robocasa", task="CloseFridge", seed=0, sam3_url="", session=sess_fake)
+        try:
+            snap0 = be_b.open()
+            assert snap0["connected"] is True and snap0["profile"] == "robocasa" and snap0["base"] == [0.0, 0.0], snap0
+            sc_b = be_b.scan_scene(["bowl"])
+            assert sc_b["ok"] and sc_b["measured_ids"] == [1], sc_b
+            o_drv = be_b.execute(parse_line("drive forward=0.3", profile=p_casa))
+            assert o_drv.ok and be_b.state_snapshot()["base"][0] == 0.3, o_drv
+            o_gt = be_b.execute(parse_line("goto 0.50 0.0 1.02 gentle=true", profile=p_casa), (0.50, 0.0, 1.02), None)
+            assert o_gt.ok, o_gt
+            # Verify `gentle=True` mapped cleanly to `speed=0.10` (no `gentle` kwarg sent to ArmHost!)
+            gt_call = [c for c in calls_seen if c[0] == "goto"][-1]
+            assert gt_call[1] == () and gt_call[2].get("speed") == 0.10 and "gentle" not in gt_call[2], gt_call
+            o_rim = be_b.execute(parse_line("rim_pick @T1", profile=p_casa), (0.55, 0.0, 0.93), None)
+            assert o_rim.ok and o_rim.holding is True, o_rim
+            # Stop raises episode_over with verdict success=True
+            o_stop = be_b.execute(parse_line("push_arc 0.60 0.20 1.10 angle=-60", profile=p_casa), (0.60, 0.20, 1.10), None)
+            assert o_stop.episode_over is True and o_stop.ok is True and o_stop.data["verdict"]["success"] is True, o_stop
+            v_fin = be_b.finish()
+            assert v_fin and v_fin["success"] is True
+        finally:
+            be_b.close()
+            assert sess_fake.closed is True
+    finally:
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
 if __name__ == "__main__":
     test_planner_defaults_and_reasoning_effort()
     test_command_parser()
@@ -1596,4 +1889,5 @@ if __name__ == "__main__":
     test_press_probe_container_place_and_zoom_clamp()
     test_press_fist_open_drift_side_pick_pour_clearance()
     test_release_polish_and_thin_pick()
+    test_multi_embodiment_profiles_skills_and_bench_backend()
     print("ALL TESTS PASSED")

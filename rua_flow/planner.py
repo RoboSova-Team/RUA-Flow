@@ -36,6 +36,7 @@ from . import __version__
 
 from .commands import Rejected, RobotCommand, RobotLineParser
 from .perception import format_scene_compact
+from .profiles import EmbodimentProfile, ROBODOJO_PROFILE
 from .trace import get_trace_dir, save_frames, write_json
 
 # Legacy prompt kept for `RUA_FLOW_COMPACT_KV=0` A/B baseline comparisons and DemoRobotProvider.
@@ -162,7 +163,154 @@ _TERM_ENV = (
 )
 
 
-def build_sparse_system_prompt(*, allow_ask: bool = False, model_terminated: bool = True, enable_skills: bool = True) -> str:
+def _build_profile_sparse_prompt(
+    profile: EmbodimentProfile,
+    *,
+    allow_ask: bool,
+    model_terminated: bool,
+    enable_skills: bool,
+) -> str:
+    arm_tok = "" if profile.is_single_arm else "<arm> "
+    cams_spec = "|".join([*profile.cameras, "all"])
+    grip_spec = "open|close|light|0..1" if profile.supports_light_grip else "open|close|0..1"
+    goto_opts = [
+        f"[grip={grip_spec}]",
+        "[gentle=true]",
+    ]
+    if profile.supports_contact_flag:
+        goto_opts.append("[contact=true]")
+    goto_opts.extend(["[pitch=90]", "[yaw=auto]", "[roll=0]"])
+    if profile.supports_path_mode:
+        goto_opts.append("[path=auto|line|swing]")
+    else:
+        goto_opts.append("[speed=0.01..0.25]")
+    goto_opts.append("[dry_run=true]")
+    opts_str = " ".join(goto_opts)
+
+    cmd_lines: list[str] = []
+    if enable_skills:
+        cmd_lines.append(
+            "Commands (prefer closed-loop Skills when they fit — they run locally with auto-retry and save turns; "
+            "use raw `goto`/`grip` and fixture primitives for custom maneuvers):"
+        )
+        if "pick" in profile.enabled_skills:
+            cmd_lines.append(f'  pick {arm_tok}@T<id>|"<obj>"|<x> <y> <z> [yaw=auto|deg] [pitch=90] [dz=...] [lift=0.12] [refine=auto]')
+        if "place" in profile.enabled_skills:
+            cmd_lines.append(f"  place {arm_tok}@T<id>|<x> <y> <z> [top=true] [dx=0] [dy=0] [dz=...] [yaw=deg] [pitch=deg] [retract=0.10]")
+        if "handoff" in profile.enabled_skills and profile.has_dual_arm:
+            hx, hy = profile.handoff_xy or (0.0, -0.15)
+            cmd_lines.append(f"  handoff <from_arm> [x y]            # relay onto center ({hx:.2f},{hy:.2f}) and retract clear")
+        if "press" in profile.enabled_skills:
+            cmd_lines.append(f"  press {arm_tok}@T<id>|<x> <y> <z> [depth=0.014] [times=1]")
+        if "push" in profile.enabled_skills:
+            cmd_lines.append(f"  push {arm_tok}@T<id>|<x> <y> <z> to <x2> <y2> [z=...]")
+        if "pour" in profile.enabled_skills:
+            cmd_lines.append(f"  pour {arm_tok}@T<id>|<x> <y> <z> [wait=55] [side=auto|left|right]")
+    else:
+        cmd_lines.append("Commands:")
+
+    if profile.has_mobile_base:
+        cmd_lines.append("  drive [forward=<m>] [left=<m>] [turn=<deg>] | drive to=x,y|@T<id> [heading=<deg>] | drive about=x,y|@T<id> turn=<deg> [dry_run=true]")
+    if profile.supports_arc:
+        cmd_lines.append(f"  arc {arm_tok}<hinge_x hinge_y hinge_z> angle=<deg> [axis=0,0,1] [grip={grip_spec}] [speed=0.10] [dry_run=true]")
+    if profile.supports_push_arc:
+        cmd_lines.append(f"  push_arc {arm_tok}<hinge_x hinge_y hinge_z> angle=<deg> [axis=0,0,1] [push=dx,dy,dz] [press=0.03] [tilt=25] [dry_run=true]")
+    if profile.supports_rim_pick:
+        cmd_lines.append(f'  rim_pick {arm_tok}<@T<id>|"<obj>"|x y z> [pitch=45] [inset=0.012] [under=0.015] [lift=0.10] [outer=true] [dry_run=true]')
+
+    cmd_lines.extend([
+        f"  goto {arm_tok}@T<id> [top=true|false] [dx=0] [dy=0] [dz=0] {opts_str}",
+        f"  goto {arm_tok}<x> <y> <z> {opts_str}",
+        f"  goto {arm_tok}by <dx> <dy> <dz> {opts_str}",
+        f"  grip {arm_tok}{grip_spec}",
+        "  home" if profile.is_single_arm else f"  home [{'|'.join(profile.arms)}|both]",
+        "  refine @T<id>               # re-measure @T<id> (skip if already accurate)",
+        '  scan "<q1>" ["<q2>" ...]    # batch find+measure matching objects + update SoM overlay',
+        '  find <cam> "<obj>"|at=x,y|box=x0,y0,x1,y1|points=x1,y1,... [labels=1,0]',
+        '  measure "<obj>"|@M1|@last|@T1',
+        f'  look <{cams_spec}> [grid] [masks|masks=@T1,@T2] [tile] [crop=x0,y0,x1,y1] [zoom=3] [marks="x,y:lbl;wx,wy,wz:lbl"]',
+        "  to_world <cam> <x,y> [z=...] [pair=cam2,x2,y2]",
+        "  to_pixel <x> <y> <z> [cam]",
+        "  wait <steps> [sample=1..6]",
+        '  note "<concise fact>"',
+    ])
+    if allow_ask:
+        cmd_lines.append('  ask "<question>"')
+    cmd_lines.append('  done "<short summary>"')
+
+    overviews = ", ".join(f"`{c}`" for c in profile.overview_cams)
+    wrists = ", ".join(f"`{c}`" for c in profile.all_wrist_cams()) or "none"
+    term_line = _TERM_MODEL if model_terminated else _TERM_ENV
+    hints_block = "\n".join(f"- {h}" for h in profile.physics_hints) if profile.physics_hints else ""
+    if hints_block:
+        hints_block += "\n"
+
+    if enable_skills:
+        if profile.is_single_arm:
+            if profile.has_mobile_base:
+                ex_block = (
+                    "Example output (start directly on line 1 with a verb):\n"
+                    "drive forward=0.35\n"
+                    "pick @T2\n"
+                    "place @T1\n"
+                )
+            else:
+                ex_block = (
+                    "Example output (start directly on line 1 with a verb):\n"
+                    "pick @T2\n"
+                    "place @T1\n"
+                )
+        else:
+            ex_block = _EXAMPLE_SKILLS
+    else:
+        if profile.is_single_arm:
+            ex_block = (
+                "Example output (start directly on line 1 with a verb):\n"
+                "goto @T2 top=true dz=0.08 grip=open pitch=90\n"
+                "goto @T2 top=false dz=0 gentle=true pitch=90\n"
+                "grip close\n"
+                "goto by 0 0 0.12 gentle=true\n"
+            )
+        else:
+            ex_block = _EXAMPLE_RAW
+
+    return (
+        f"You are RUA-Flow, a sparse high-level robot manipulation planner ({profile.world_frame_hint or profile.display_name}).\n"
+        "Emit ONE raw command per line. NO markdown, NO prose, NO comments, NO redundant `say`.\n\n"
+        + "\n".join(cmd_lines)
+        + "\n\nSparse Macro Execution (CRITICAL):\n"
+        "- Lines execute sequentially as you stream. Do NOT stop after `grip close` or `goto` just to check the result!\n"
+        "- The local runtime aborts remaining queued lines of your turn and re-invokes you with fresh images if ANY mutating command fails/is blocked/drops an object, if `grip close` closes empty (`holding=false`), or if safety denies a command. (`dry_run=true` is read-only and never aborts.)\n"
+        "- Minimize planner turns: emit 1 complete sub-goal per turn (typically 1-4 skill/primitive lines or 6-14 raw commands; cap 24 cmds/turn). Do NOT spend >2 consecutive turns on `look`/`crop`/`to_world` without moving.\n\n"
+        "Perception, Cameras & Memory:\n"
+        "- MEMORY (CRITICAL): only the latest turn's images are kept in context. Record any crucial visual facts you will need later using `note \"<fact>\"`.\n"
+        f"- Every turn ALREADY includes overview camera(s) ({overviews}, with SoM `@T<id>` tags on `{profile.primary_cam}` after `scan`) plus active/holding wrist camera ({wrists}). Do NOT waste turns calling bare `look` when you can already see the scene.\n"
+        "- `Scene` format: `@T1 name(color) c=(x,y,z) top=z sz=LxWxHcm yaw=deg v=N±Emm [flags]`. Do NOT re-run `find`/`measure` on already-measured `@T<id>` unless it moved, dropped, or is marked stale.\n"
+        f"- Max gripper opening is {profile.max_grip_width_m * 100:.1f}cm. If an object is tagged `[wide>...]`"
+        + (", use `rim_pick @T<id>` for bowls/plates/pans or grasp a narrower handle/part." if profile.supports_rim_pick else ", grasp a narrower handle/rim/part or call `scan \"<part>\"`.")
+        + "\n\nEmbodiment & Manipulation:\n"
+        + hints_block
+        + "- Carrying & release: NEVER pass `grip=open` on a `goto` while holding; move first, then open gripper. Always carry with `gentle=true`. Release ~1cm above target surface, then lift straight up.\n"
+        + "- Pouring: pick the container upright from the side (`pitch=20`), then call `pour`.\n"
+        + f"- {term_line}\n\n"
+        + ex_block
+    )
+
+
+def build_sparse_system_prompt(
+    *,
+    allow_ask: bool = False,
+    model_terminated: bool = True,
+    enable_skills: bool = True,
+    profile: EmbodimentProfile | None = None,
+) -> str:
+    if profile is not None and profile.name != "robodojo":
+        return _build_profile_sparse_prompt(
+            profile,
+            allow_ask=allow_ask,
+            model_terminated=model_terminated,
+            enable_skills=enable_skills,
+        )
     ask_line = '  ask "<question>"\n' if allow_ask else ""
     term_line = _TERM_MODEL if model_terminated else _TERM_ENV
     skills_header = _SKILLS_HEADER if enable_skills else "Commands:\n"
@@ -213,8 +361,8 @@ def default_max_reasoning_chars() -> int:
 
 
 def default_max_reasoning_seconds() -> float:
-    """Soft wall-time cap (seconds) while streaming reasoning before first content token (0 = unlimited)."""
-    raw = env_str("MAX_REASONING_SECONDS", "18.0").strip()
+    """Safety wall-time cap (seconds) while streaming reasoning after first reasoning token (0 = unlimited)."""
+    raw = env_str("MAX_REASONING_SECONDS", "60.0").strip()
     return max(0.0, float(raw))
 
 
@@ -249,7 +397,7 @@ class PlannerConfig:
     allow_ask: bool = field(default_factory=lambda: env_bool("ALLOW_ASK", False))
     model_terminated: bool = field(default_factory=lambda: env_bool("MODEL_TERMINATED", True))
     enable_skills: bool = field(default_factory=lambda: env_bool("ENABLE_SKILLS", True))
-    kv_max_turns: int = field(default_factory=lambda: int(env_str("KV_MAX_TURNS", "120")))
+    kv_max_turns: int = field(default_factory=lambda: int(env_str("KV_MAX_TURNS", "32")))
 
 
 _proxy_clients: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
@@ -788,11 +936,18 @@ def build_compact_delta(
     include_scene: bool,
     new_notes: Sequence[str],
     image_labels: Sequence[str],
+    profile: EmbodimentProfile | None = None,
 ) -> str:
     """Compact per-turn user delta text placed BEFORE images so dropping images preserves KV cache."""
     arms = state.get("arms") or {}
     arm_str = " ".join(_format_arm_compact(a, arms[a]) for a in sorted(arms))
-    lines = [f"T{turn} s={state.get('step')}/{state.get('step_limit')} {arm_str}".strip()]
+    base_str = ""
+    if state.get("base") is not None:
+        bx, by = state["base"][:2]
+        hdg = state.get("heading")
+        hdg_s = f" hdg={float(hdg):.0f}°" if hdg is not None else ""
+        base_str = f" base=({float(bx):.3f},{float(by):.3f}){hdg_s}"
+    lines = [f"T{turn} s={state.get('step')}/{state.get('step_limit')} {arm_str}{base_str}".strip()]
     if prev_results:
         lines.append("Prev:")
         for r in prev_results:
@@ -806,7 +961,16 @@ def build_compact_delta(
         lines.append("Notes: " + " | ".join(new_notes))
     if image_labels:
         lines.append("Imgs: " + ", ".join(image_labels))
-    lines.append("Output ONLY raw command lines starting with a verb (pick/place/handoff/press/push/pour/goto/grip/home/scan/refine/look/find/measure/to_world/to_pixel/wait/note/done). NO prose, NO markdown.")
+    if profile is None or profile.name == "robodojo":
+        verb_list = "pick/place/handoff/press/push/pour/goto/grip/home/scan/refine/look/find/measure/to_world/to_pixel/wait/note/done"
+    else:
+        vs: list[str] = [v for v in profile.enabled_skills if profile.supports_verb(v)]
+        for extra in ("drive", "arc", "push_arc", "rim_pick"):
+            if profile.supports_verb(extra):
+                vs.append(extra)
+        vs.extend(["goto", "grip", "home", "scan", "refine", "look", "find", "measure", "to_world", "to_pixel", "wait", "note", "done"])
+        verb_list = "/".join(vs)
+    lines.append(f"Output ONLY raw command lines starting with a verb ({verb_list}). NO prose, NO markdown.")
     return "\n".join(lines)
 
 
@@ -830,6 +994,7 @@ async def run_planner_loop(
     is_stopped: Callable[[], bool],
     dispatch_command: Callable[[RobotCommand], Awaitable[dict[str, Any]]],
     on_event: Callable[[str, dict[str, Any]], None],
+    profile: EmbodimentProfile | None = None,
 ) -> RunResult:
     """Freefall-style streaming planner: parse complete lines while streaming and execute in order."""
     history: list[str] = []
@@ -859,6 +1024,7 @@ async def run_planner_loop(
             allow_ask=bool(cfg.allow_ask),
             model_terminated=bool(cfg.model_terminated),
             enable_skills=bool(cfg.enable_skills),
+            profile=profile,
         )
         static_prefix = [
             Message(role="system", content=sys_prompt),
@@ -897,7 +1063,7 @@ async def run_planner_loop(
             # Batch-evict oldest slice only if history exceeds kv_max_turns so KV prefix stays warm.
             max_kv = max(24, int(cfg.kv_max_turns))
             if len(kv_turns) > max_kv:
-                kv_turns = kv_turns[max(8, max_kv // 6):]
+                kv_turns = kv_turns[max(8, max_kv // 4):]
             scene_text = format_scene_compact(state.get("things") or [])
             include_scene = (turn == 1) or (scene_text != last_scene_text) or ((turn - last_scene_turn) >= 6)
             if include_scene:
@@ -915,6 +1081,7 @@ async def run_planner_loop(
                 include_scene=include_scene,
                 new_notes=new_notes,
                 image_labels=img_labels,
+                profile=profile,
             )
             messages = list(static_prefix)
             for u_txt, a_txt in kv_turns:
@@ -944,7 +1111,7 @@ async def run_planner_loop(
             },
         )
 
-        parser = RobotLineParser()
+        parser = RobotLineParser(profile=profile)
         queue: asyncio.Queue[RobotCommand | None] = asyncio.Queue()
         abort_turn = asyncio.Event()
         terminal_result: dict[str, str] = {}
@@ -1038,11 +1205,12 @@ async def run_planner_loop(
                 turn_had_action = True
                 res = await dispatch_command(cmd)
                 desc = cmd.describe()
-                entry = f"{desc} -> [{res['status']}] {res['summary']}"
+                kv_desc = desc if len(desc) <= 320 else f"{desc[:320]}... ({len(desc)} chars)"
+                entry = f"{kv_desc} -> [{res['status']}] {res['summary']}"
                 history.append(entry)
                 executed.append(entry)
-                turn_executed_lines.append(desc)
-                turn_compact_results.append(compact_result_line(desc, res))
+                turn_executed_lines.append(kv_desc)
+                turn_compact_results.append(compact_result_line(kv_desc, res))
                 if res.get("interrupted") or is_stopped():
                     terminal_result["status"] = "stopped"
                     terminal_result["summary"] = res["summary"]
@@ -1077,6 +1245,16 @@ async def run_planner_loop(
             if disable_cap and getattr(provider, "_rua_wrapped", False):
                 setattr(provider, "max_reasoning_chars", 0)
                 setattr(provider, "max_reasoning_seconds", 0.0)
+            def _record_rejected(item: Rejected) -> None:
+                nonlocal syntax_errors
+                syntax_errors += 1
+                raw_clip = item.raw if len(item.raw) <= 240 else f"{item.raw[:240]}... ({len(item.raw)} chars)"
+                rejected_items.append({"raw": raw_clip, "reason": item.reason})
+                on_event("planner.rejected", {"raw": raw_clip, "reason": item.reason})
+                msg = f"SYNTAX ERROR: {raw_clip!r} ({item.reason})"
+                history.append(msg)
+                turn_compact_results.append(msg)
+
             try:
                 async for chunk in provider.stream(req_msgs, images=images, max_tokens=cfg.max_tokens):
                     if ttft_ms is None and chunk:
@@ -1088,11 +1266,7 @@ async def run_planner_loop(
                     on_event("planner.delta", {"turn": turn, "text": chunk})
                     for item in parser.feed(chunk):
                         if isinstance(item, Rejected):
-                            syntax_errors += 1
-                            rejected_items.append({"raw": item.raw, "reason": item.reason})
-                            on_event("planner.rejected", {"raw": item.raw, "reason": item.reason})
-                            history.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
-                            turn_compact_results.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
+                            _record_rejected(item)
                         elif not abort_turn.is_set():
                             if cfg.max_cmds_per_turn > 0 and cmd_count >= cfg.max_cmds_per_turn:
                                 hit_cmd_cap = True
@@ -1111,11 +1285,7 @@ async def run_planner_loop(
                 if not hit_cmd_cap and not abort_turn.is_set() and not is_stopped():
                     for item in parser.flush():
                         if isinstance(item, Rejected):
-                            syntax_errors += 1
-                            rejected_items.append({"raw": item.raw, "reason": item.reason})
-                            on_event("planner.rejected", {"raw": item.raw, "reason": item.reason})
-                            history.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
-                            turn_compact_results.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
+                            _record_rejected(item)
                         elif not abort_turn.is_set():
                             if cfg.max_cmds_per_turn > 0 and cmd_count >= cfg.max_cmds_per_turn:
                                 hit_cmd_cap = True
@@ -1154,7 +1324,7 @@ async def run_planner_loop(
                         f"[Reasoning budget reached (~{max(1, cap_chars // 4)} tokens). Draft tail:\n{tail}\n]\n"
                         "Stop thinking and emit ONLY the concrete raw command lines now."
                     )
-                    parser = RobotLineParser()
+                    parser = RobotLineParser(profile=profile)
                     raw_chunks.clear()
                     await _drain_stream(_with_tail_nudge(nudge), effort_override="none", disable_cap=True)
             pre_usage = dict(getattr(provider, "last_usage", None) or {})
@@ -1175,7 +1345,7 @@ async def run_planner_loop(
                     + "Output ONLY the concrete raw command lines now."
                 )
                 on_event("planner.retry", {"turn": turn, "reason": "length_none_inline", "attempt": 1})
-                parser = RobotLineParser()
+                parser = RobotLineParser(profile=profile)
                 raw_chunks.clear()
                 syntax_errors = 0
                 await _drain_stream(_with_tail_nudge(nudge), effort_override="none", disable_cap=True)

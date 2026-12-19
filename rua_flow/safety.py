@@ -13,6 +13,7 @@ from freefall.types import Frame
 
 from .commands import RobotCommand
 from .decider import action_risk
+from .profiles import EmbodimentProfile
 
 DecisionKind = Literal["allow", "deny"]
 
@@ -47,17 +48,44 @@ class SafetyPolicy:
     # Defaults mirror HexaShell hexashell/world.py (RoboDojo dual ARX X5)
     table_z: float = 0.765
     min_z_margin: float = -0.015
-    x_bounds: tuple[float, float] = (-0.75, 0.75)
-    y_bounds: tuple[float, float] = (-0.65, 0.55)
+    min_z_override: float | None = None
+    x_bounds: tuple[float, float] | None = (-0.75, 0.75)
+    y_bounds: tuple[float, float] | None = (-0.65, 0.55)
     z_max: float = 1.45
     max_step_dist_m: float = 0.65
+    max_drive_m: float = 4.0
     confirm_dist_m: float = 0.25
     confirm_dual_arm_m: float = 0.14
     max_wait_steps: int = 200
     confirm_drop_height_m: float = 0.04
     confirm_contact: bool = True
+    has_dual_arm: bool = True
+    has_mobile_base: bool = False
     risk_threshold: float = 0.6
     risk_timeout_s: float = 8.0
+
+    @classmethod
+    def from_profile(cls, profile: EmbodimentProfile) -> SafetyPolicy:
+        tz = float(profile.table_z) if profile.table_z is not None else float(profile.min_z)
+        return cls(
+            table_z=tz,
+            min_z_margin=-0.015,
+            min_z_override=float(profile.min_z),
+            x_bounds=profile.x_bounds,
+            y_bounds=profile.y_bounds,
+            z_max=float(profile.max_z),
+            max_step_dist_m=float(profile.max_step_dist_m),
+            max_drive_m=float(profile.max_drive_m),
+            max_wait_steps=int(profile.max_wait_steps),
+            has_dual_arm=bool(profile.has_dual_arm),
+            has_mobile_base=bool(profile.has_mobile_base),
+        )
+
+    @property
+    def floor_z(self) -> float:
+        if self.min_z_override is not None:
+            return float(self.min_z_override)
+        return float(self.table_z + self.min_z_margin)
 
 
 @dataclass
@@ -86,7 +114,7 @@ class RobotSafetyGate:
     """Evaluates every RobotCommand before execution.
 
     Headless order:
-    1. Hard DENY rules (workspace fence, table collision floor, invalid wait, huge single jump).
+    1. Hard DENY rules (workspace fence, floor/ceiling, invalid wait/drive/arc, huge single jump).
     2. Soft physical warning rules (high release, contact=True, large move, dual-arm proximity)
        are logged as non-blocking `allow` (`<rule>_flagged`) so headless eval never stalls.
     3. Optional Decider risk score (for `goto` and `grip`) with timeout and fallback.
@@ -156,10 +184,36 @@ class RobotSafetyGate:
 
         arms = state.get("arms") or {}
         if cmd.verb == "home":
-            held = [a for a, info in arms.items() if info.get("holding") is True]
-            if held and (cmd.args["arm"] == "both" or cmd.args["arm"] in held):
+            arm = cmd.args["arm"]
+            targets = list(arms.keys()) if arm == "both" else [arm]
+            held = [a for a in targets if (arms.get(a) or {}).get("holding") is True]
+            if held:
                 return self._maybe_confirm(f"homing while holding object in {held}", "home_while_holding", mode)
             return SafetyVerdict("allow", "return arm(s) to home pose", "home_ok")
+
+        if cmd.verb == "drive":
+            if not p.has_mobile_base:
+                return SafetyVerdict("deny", "drive denied on fixed-base robot", "no_mobile_base")
+            fwd = float(cmd.args.get("forward") or 0.0)
+            lft = float(cmd.args.get("left") or 0.0)
+            turn = float(cmd.args.get("turn") or 0.0)
+            if math.hypot(fwd, lft) > p.max_drive_m:
+                return SafetyVerdict("deny", f"drive distance {math.hypot(fwd, lft):.2f}m exceeds {p.max_drive_m:.1f}m", "drive_bounds")
+            if abs(turn) > 360.0:
+                return SafetyVerdict("deny", f"drive turn {turn:.1f} deg exceeds +-360", "drive_turn")
+            return SafetyVerdict("allow", "mobile base drive within bounds", "drive_ok")
+
+        if cmd.verb in ("arc", "push_arc"):
+            ang = float(cmd.args.get("angle") or 0.0)
+            if ang == 0.0 or abs(ang) > 180.0:
+                return SafetyVerdict("deny", f"{cmd.verb} angle {ang:.1f} must be in [-180, 180] and non-zero", "arc_angle")
+            return SafetyVerdict("allow", f"{cmd.verb} {ang:.1f} deg", f"{cmd.verb}_ok")
+
+        if cmd.verb == "rim_pick":
+            arm = cmd.args["arm"]
+            if (arms.get(arm) or {}).get("holding") is True:
+                return SafetyVerdict("deny", f"rim_pick: {arm} is already holding an object", "already_holding")
+            return SafetyVerdict("allow", "rim_pick within bounds", "rim_pick_ok")
 
         if cmd.verb == "grip":
             arm = cmd.args["arm"]
@@ -188,17 +242,18 @@ class RobotSafetyGate:
             if resolved_xyz is None:
                 return SafetyVerdict("deny", "goto target could not be resolved to 3D xyz", "unresolved_target")
             x, y, z = (float(v) for v in resolved_xyz)
-            min_z = p.table_z + p.min_z_margin
-            if not (p.x_bounds[0] <= x <= p.x_bounds[1] and p.y_bounds[0] <= y <= p.y_bounds[1]):
-                return SafetyVerdict(
-                    "deny",
-                    f"target ({x:.3f}, {y:.3f}, {z:.3f}) outside workspace XY {p.x_bounds} x {p.y_bounds}",
-                    "workspace_xy",
-                )
+            min_z = p.floor_z
+            if p.x_bounds is not None and p.y_bounds is not None:
+                if not (p.x_bounds[0] <= x <= p.x_bounds[1] and p.y_bounds[0] <= y <= p.y_bounds[1]):
+                    return SafetyVerdict(
+                        "deny",
+                        f"target ({x:.3f}, {y:.3f}, {z:.3f}) outside workspace XY {p.x_bounds} x {p.y_bounds}",
+                        "workspace_xy",
+                    )
             if z < min_z:
                 return SafetyVerdict(
                     "deny",
-                    f"target z={z:.3f}m below table safety floor {min_z:.3f}m (table_z={p.table_z:.3f}m)",
+                    f"target z={z:.3f}m below safety floor {min_z:.3f}m (table_z={p.table_z:.3f}m)",
                     "table_floor",
                 )
             if z > p.z_max:
@@ -217,16 +272,17 @@ class RobotSafetyGate:
             if cmd.args.get("contact") and p.confirm_contact:
                 return self._maybe_confirm(f"{arm} goto with contact=True (forceful push/insert)", "contact_mode", mode)
 
-            other = "right" if arm == "left" else "left"
-            other_at = (arms.get(other) or {}).get("at")
-            if other_at is not None:
-                sep = _dist((x, y, z), other_at)
-                if sep < p.confirm_dual_arm_m:
-                    return self._maybe_confirm(
-                        f"{arm} target is {sep * 100:.1f} cm from {other} arm (< {p.confirm_dual_arm_m * 100:.0f} cm)",
-                        "dual_arm_proximity",
-                        mode,
-                    )
+            if p.has_dual_arm:
+                other = "right" if arm == "left" else "left"
+                other_at = (arms.get(other) or {}).get("at")
+                if other_at is not None:
+                    sep = _dist((x, y, z), other_at)
+                    if sep < p.confirm_dual_arm_m:
+                        return self._maybe_confirm(
+                            f"{arm} target is {sep * 100:.1f} cm from {other} arm (< {p.confirm_dual_arm_m * 100:.0f} cm)",
+                            "dual_arm_proximity",
+                            mode,
+                        )
 
             if dist > p.confirm_dist_m:
                 return self._maybe_confirm(

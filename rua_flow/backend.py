@@ -30,6 +30,7 @@ from .perception import (
     query_root,
     render_som_overlay,
 )
+from .profiles import EmbodimentProfile, get_profile
 from .safety import MotionInterrupted, RobotKillSwitch
 
 CAMERAS = ("head", "left_wrist", "right_wrist")
@@ -86,17 +87,25 @@ def _to_frame(
 class BaseRobotBackend:
     kind: str = "base"
 
-    def __init__(self, kill_switch: RobotKillSwitch, *, on_frame: Callable[[str, Frame], None] | None = None) -> None:
+    def __init__(
+        self,
+        kill_switch: RobotKillSwitch,
+        *,
+        on_frame: Callable[[str, Frame], None] | None = None,
+        profile: str | EmbodimentProfile | None = None,
+    ) -> None:
+        self.profile: EmbodimentProfile = get_profile(profile)
         self.kill_switch = kill_switch
         self.on_frame = on_frame
         self._start_t = time.monotonic()
         self._cache_lock = threading.Lock()
         self._exec_lock = threading.Lock()
-        self._gates: dict[str, ChangeGate] = {c: ChangeGate(threshold=0.8, heartbeat_s=2.0) for c in CAMERAS}
-        self._rings: dict[str, FrameRing] = {c: FrameRing(size=8) for c in (*CAMERAS, "overlay")}
+        self._gates: dict[str, ChangeGate] = {c: ChangeGate(threshold=0.8, heartbeat_s=2.0) for c in self.profile.cameras}
+        self._rings: dict[str, FrameRing] = {c: FrameRing(size=8) for c in (*self.profile.cameras, "overlay")}
         self._cached_state: dict[str, Any] = {
             "connected": False,
             "backend": self.kind,
+            "profile": self.profile.name,
             "arms": {},
             "step": 0,
             "step_limit": None,
@@ -156,8 +165,9 @@ class BaseRobotBackend:
     def mark_cameras_shown(self, cams: Sequence[str]) -> None:
         return None
 
-    def latest_frame(self, cam: str = "head") -> Frame | None:
-        ring = self._rings.get(cam)
+    def latest_frame(self, cam: str | None = None) -> Frame | None:
+        key = self.profile.primary_cam if cam is None else cam
+        ring = self._rings.get(key)
         return None if ring is None else ring.newest()
 
     def get_frame_resized(self, cam: str, max_edge: int, quality: int = 70) -> Frame | None:
@@ -188,7 +198,8 @@ class BaseRobotBackend:
     def _ingest_cam(self, cam: str, rgb: np.ndarray, t_now: float, *, force: bool = False) -> Frame | None:
         with self._cache_lock:
             self._frames_offered += 1
-        frame = _to_frame(rgb, t_now, cam, gate=self._gates[cam], force=force)
+        gate = self._gates.setdefault(cam, ChangeGate(threshold=0.8, heartbeat_s=2.0))
+        frame = _to_frame(rgb, t_now, cam, gate=gate, force=force)
         if frame is not None:
             with self._cache_lock:
                 self._frames_kept += 1
@@ -235,7 +246,8 @@ class BaseRobotBackend:
                 return None, None, f"unknown reference @{ref}; run `measure` first"
             if "stale" in (thing.get("flags") or ()):
                 c = thing.get("center")
-                on_z = float(thing["on_z"]) if thing.get("on_z") is not None else 0.765
+                def_z = self.profile.table_z if self.profile.table_z is not None else self.profile.min_z
+                on_z = float(thing["on_z"]) if thing.get("on_z") is not None else float(def_z)
                 if c is not None:
                     return None, None, (
                         f"reference @{ref} is stale (former spot: x={float(c[0]):.3f}, y={float(c[1]):.3f}, "
@@ -274,6 +286,19 @@ class BaseRobotBackend:
             if low and low in str(t.get("label", "")).strip().lower():
                 return t
         return None
+
+    def resolve_point_ref(self, ref: str) -> tuple[tuple[float, float, float] | None, str | None]:
+        """Resolve `@T<id>` or object label into a 3D world center for `drive`/`arc`/`push_arc`/`rim_pick`."""
+        st = self.state_snapshot()
+        thing = self._match_thing(ref, st.get("things") or [])
+        if thing is None:
+            return None, f"unknown reference @{ref.lstrip('@')}; run `scan` or `measure` first"
+        if "stale" in (thing.get("flags") or ()):
+            return None, f"reference @{ref.lstrip('@')} is stale; run `scan` or `measure` first"
+        c = thing.get("center")
+        if c is None:
+            return None, f"reference @{ref.lstrip('@')} has no 3D center"
+        return (round(float(c[0]), 4), round(float(c[1]), 4), round(float(c[2]), 4)), None
 
     def resolve_ref_label(self, cmd: RobotCommand) -> str | None:
         ref = cmd.args.get("ref")
@@ -1406,7 +1431,7 @@ class _MockObj:
 
 
 class MockRobotBackend(BaseRobotBackend):
-    """Fast in-memory dual-arm tabletop simulator matching RoboDojo geometry (table_z=0.765)."""
+    """Fast in-memory multi-embodiment simulator supporting RoboDojo, RoboTwin, LIBERO, and RoboCasa profiles."""
 
     kind = "mock-tabletop"
     TABLE_Z = 0.765
@@ -1417,27 +1442,50 @@ class MockRobotBackend(BaseRobotBackend):
         *,
         step_delay_s: float = 0.04,
         on_frame: Callable[[str, Frame], None] | None = None,
+        profile: str | EmbodimentProfile | None = "robodojo",
     ) -> None:
-        super().__init__(kill_switch, on_frame=on_frame)
+        super().__init__(kill_switch, on_frame=on_frame, profile=profile)
         self.step_delay_s = step_delay_s
         self.step = 0
         self.step_limit = 500
-        self.arms: dict[str, dict[str, Any]] = {
-            "left": {"at": [-0.26, -0.26, 0.96], "angles": [90.0, 0.0, 0.0], "gripper": 1.0, "holding": False},
-            "right": {"at": [0.26, -0.26, 0.96], "angles": [90.0, 0.0, 0.0], "gripper": 1.0, "holding": False},
-        }
-        self._home_pose = {"left": [-0.26, -0.26, 0.96], "right": [0.26, -0.26, 0.96]}
-        self.objects: list[_MockObj] = [
-            _MockObj(1, "red block", [-0.12, -0.04, 0.790], (0.05, 0.05, 0.05), (220, 68, 55)),
-            _MockObj(2, "blue block", [0.02, 0.06, 0.790], (0.05, 0.05, 0.05), (66, 133, 244)),
-            _MockObj(3, "green cup", [0.16, -0.02, 0.805], (0.06, 0.06, 0.08), (52, 168, 83)),
-            _MockObj(4, "tray", [0.02, -0.16, 0.775], (0.16, 0.12, 0.02), (180, 150, 95)),
-        ]
+        tz = self.profile.table_z if self.profile.table_z is not None else (0.90 if self.profile.name == "robocasa" else 0.765)
+        self.TABLE_Z = float(tz)
+        self.base: list[float] | None = [0.0, 0.0, 0.0] if self.profile.has_mobile_base else None
+        if self.profile.is_single_arm:
+            arm_name = self.profile.default_arm
+            home_z = round(self.TABLE_Z + 0.25, 3)
+            self.arms: dict[str, dict[str, Any]] = {
+                arm_name: {"at": [0.32, 0.0, home_z], "angles": [90.0, 0.0, 0.0], "gripper": 1.0, "holding": False},
+            }
+            self._home_pose = {arm_name: [0.32, 0.0, home_z]}
+            self.objects: list[_MockObj] = [
+                _MockObj(1, "red block", [0.44, -0.08, self.TABLE_Z + 0.025], (0.05, 0.05, 0.05), (220, 68, 55)),
+                _MockObj(2, "blue block", [0.46, 0.08, self.TABLE_Z + 0.025], (0.05, 0.05, 0.05), (66, 133, 244)),
+                _MockObj(3, "green cup", [0.40, 0.14, self.TABLE_Z + 0.040], (0.06, 0.06, 0.08), (52, 168, 83)),
+                _MockObj(4, "tray", [0.44, 0.0, self.TABLE_Z + 0.010], (0.16, 0.12, 0.02), (180, 150, 95)),
+            ]
+            if self.profile.supports_rim_pick:
+                self.objects.append(
+                    _MockObj(5, "ceramic bowl", [0.48, -0.14, self.TABLE_Z + 0.030], (0.14, 0.14, 0.06), (220, 220, 230))
+                )
+        else:
+            home_z = round(self.TABLE_Z + 0.195, 3)
+            self.arms = {
+                "left": {"at": [-0.26, -0.26, home_z], "angles": [90.0, 0.0, 0.0], "gripper": 1.0, "holding": False},
+                "right": {"at": [0.26, -0.26, home_z], "angles": [90.0, 0.0, 0.0], "gripper": 1.0, "holding": False},
+            }
+            self._home_pose = {"left": [-0.26, -0.26, home_z], "right": [0.26, -0.26, home_z]}
+            self.objects = [
+                _MockObj(1, "red block", [-0.12, -0.04, self.TABLE_Z + 0.025], (0.05, 0.05, 0.05), (220, 68, 55)),
+                _MockObj(2, "blue block", [0.02, 0.06, self.TABLE_Z + 0.025], (0.05, 0.05, 0.05), (66, 133, 244)),
+                _MockObj(3, "green cup", [0.16, -0.02, self.TABLE_Z + 0.040], (0.06, 0.06, 0.08), (52, 168, 83)),
+                _MockObj(4, "tray", [0.02, -0.16, self.TABLE_Z + 0.010], (0.16, 0.12, 0.02), (180, 150, 95)),
+            ]
         self._measured: dict[int, dict[str, Any]] = {}
         self._mask_seq = 0
         self._cached_task = {
-            "instruction": "Headless tabletop mock",
-            "task_name": "mock_tabletop",
+            "instruction": f"Headless {self.profile.name} mock",
+            "task_name": f"mock_{self.profile.name}",
         }
         self._sync(force=True)
 
@@ -1452,7 +1500,7 @@ class MockRobotBackend(BaseRobotBackend):
         img = Image.new("RGB", (w, h), (22, 26, 33))
         draw = ImageDraw.Draw(img)
 
-        if cam == "head":
+        if cam in self.profile.overview_cams:
             draw.rectangle([48, 36, w - 48, h - 36], fill=(42, 47, 56), outline=(92, 102, 120), width=2)
             if grid:
                 for gx in range(-4, 5):
@@ -1469,17 +1517,22 @@ class MockRobotBackend(BaseRobotBackend):
                 lw = 3 if (highlight and obj.id in highlight) else 1
                 draw.rectangle([u - rx, v - ry, u + rx, v + ry], fill=obj.color, outline=outline, width=lw)
                 draw.text((u - rx, v - ry - 14), f"T{obj.id} {obj.label}", fill=(240, 244, 248))
-            bases = {"left": (-0.30, -0.40), "right": (0.30, -0.40)}
-            colors = {"left": (110, 200, 255), "right": (255, 165, 110)}
+            bases = {"left": (-0.30, -0.40), "right": (0.30, -0.40), "arm": (0.0, 0.0)}
+            colors = {"left": (110, 200, 255), "right": (255, 165, 110), "arm": (130, 225, 175)}
             for arm, st in self.arms.items():
-                bu, bv = self._world_to_head_px(*bases[arm], w, h)
+                bu, bv = self._world_to_head_px(*bases.get(arm, (0.0, -0.35)), w, h)
                 eu, ev = self._world_to_head_px(st["at"][0], st["at"][1], w, h)
-                draw.line([(bu, bv), (eu, ev)], fill=colors[arm], width=6)
+                col = colors.get(arm, (180, 200, 255))
+                draw.line([(bu, bv), (eu, ev)], fill=col, width=6)
                 r = 11 if st["gripper"] > 0.35 else 6
-                draw.ellipse([eu - r, ev - r, eu + r, ev + r], fill=colors[arm], outline=(255, 255, 255), width=2)
-                draw.text((eu + 12, ev - 6), f"{arm} z={st['at'][2]:.2f}", fill=colors[arm])
+                draw.ellipse([eu - r, ev - r, eu + r, ev + r], fill=col, outline=(255, 255, 255), width=2)
+                draw.text((eu + 12, ev - 6), f"{arm} z={st['at'][2]:.2f}", fill=col)
         else:
-            arm = "left" if cam == "left_wrist" else "right"
+            arm = self.profile.default_arm
+            for a_name, w_cam in self.profile.wrist_cams.items():
+                if w_cam == cam:
+                    arm = a_name
+                    break
             st = self.arms[arm]
             ax, ay, az = st["at"]
             scale = 1400.0 / max(0.18, az - self.TABLE_Z + 0.14)
@@ -1516,6 +1569,7 @@ class MockRobotBackend(BaseRobotBackend):
             self._cached_state = {
                 "connected": True,
                 "backend": self.kind,
+                "profile": self.profile.name,
                 "perception": True,
                 "sam3_url": "mock",
                 "step": self.step,
@@ -1529,11 +1583,12 @@ class MockRobotBackend(BaseRobotBackend):
                     }
                     for a, st in self.arms.items()
                 },
+                **({"base": [round(self.base[0], 4), round(self.base[1], 4)], "heading": round(self.base[2], 1)} if self.base is not None else {}),
                 "verdict": None,
             }
             self._cached_things = list(self._measured.values())
         t_now = self._now_t()
-        for cam in CAMERAS:
+        for cam in self.profile.cameras:
             rgb = self._render_cam(cam)
             self._ingest_cam(cam, rgb, t_now, force=force)
 
@@ -1599,7 +1654,7 @@ class MockRobotBackend(BaseRobotBackend):
                 if res.ok:
                     measured_ids.append(obj.id)
         if render_som and measured_ids:
-            rgb = self._render_cam("head", highlight=set(measured_ids))
+            rgb = self._render_cam(self.profile.primary_cam, highlight=set(measured_ids))
             frame = _to_frame(rgb, self._now_t(), f"som:{self.step}", force=True)
             if frame is not None:
                 with self._cache_lock:
@@ -1628,7 +1683,7 @@ class MockRobotBackend(BaseRobotBackend):
     ) -> ExecOutcome:
         with self._exec_lock:
             if cmd.verb == "look":
-                cam = "head" if cmd.args["cams"] == "all" else cmd.args["cams"]
+                cam = self.profile.primary_cam if cmd.args["cams"] == "all" else cmd.args["cams"]
                 hl = set(self._measured.keys()) if cmd.args.get("masks") else None
                 rgb = self._render_cam(cam, highlight=hl, grid=bool(cmd.args.get("grid")))
                 frame = _to_frame(rgb, self._now_t(), f"look:{cmd.args['cams']}", force=True)
@@ -1652,11 +1707,11 @@ class MockRobotBackend(BaseRobotBackend):
                     u, v = self._world_to_head_px(obj.xyz[0], obj.xyz[1])
                     items.append({"id": f"M{self._mask_seq}", "label": obj.label, "score": 0.96, "centroid": [u, v]})
                 if hits:
-                    rgb = self._render_cam("head", highlight={o.id for o in hits})
+                    rgb = self._render_cam(self.profile.primary_cam, highlight={o.id for o in hits})
                     frame = _to_frame(rgb, self._now_t(), f"find:{query}", force=True)
                     if frame is not None:
                         with self._cache_lock:
-                            self._overlay_caption = f"find head {query!r} -> {len(hits)}"
+                            self._overlay_caption = f"find {self.profile.primary_cam} {query!r} -> {len(hits)}"
                         self._store_frame("overlay", frame)
                 return ExecOutcome(
                     bool(items),
@@ -1677,14 +1732,15 @@ class MockRobotBackend(BaseRobotBackend):
                     "found": True,
                     "center": [round(v, 4) for v in obj.xyz],
                     "top": round(top, 4),
+                    "on_z": round(self.TABLE_Z, 4),
                     "size": list(obj.size),
                     "grip_yaw": 0.0,
                     "on": f"held by {obj.held_by}" if obj.held_by else "table",
-                    "views": ["head", "left_wrist"],
+                    "views": list(self.profile.cameras[:2]),
                     "err_mm": 1.2,
                 }
                 self._measured[obj.id] = entry
-                rgb = self._render_cam("head", highlight={obj.id})
+                rgb = self._render_cam(self.profile.primary_cam, highlight={obj.id})
                 frame = _to_frame(rgb, self._now_t(), f"measure:T{obj.id}", force=True)
                 if frame is not None:
                     with self._cache_lock:
@@ -1711,15 +1767,87 @@ class MockRobotBackend(BaseRobotBackend):
                 arm = cmd.args["arm"]
                 if cmd.args.get("dry_run"):
                     return ExecOutcome(True, f"[DRY-RUN REACHABLE] {arm} -> {resolved_xyz}")
+                for idx, k in enumerate(("pitch", "yaw", "roll")):
+                    if k in cmd.args and cmd.args[k] is not None and cmd.args[k] != "auto":
+                        self.arms[arm]["angles"][idx] = float(cmd.args[k])
                 if "grip" in cmd.args:
                     val = cmd.args["grip"]
-                    self.arms[arm]["gripper"] = 1.0 if val == "open" else 0.0 if val == "close" else float(val)
+                    self.arms[arm]["gripper"] = 1.0 if val == "open" else 0.0 if val in ("close", "light") else float(val)
                 return self._move_arm(arm, list(resolved_xyz))
+
+            if cmd.verb == "drive":
+                if self.base is None:
+                    return ExecOutcome(False, "drive unsupported on fixed-base mock")
+                bx, by, bhdg = self.base
+                byaw = math.radians(bhdg)
+                if "to" in cmd.args and isinstance(cmd.args["to"], (list, tuple)):
+                    tx, ty = float(cmd.args["to"][0]), float(cmd.args["to"][1])
+                else:
+                    fwd = float(cmd.args.get("forward") or 0.0)
+                    lft = float(cmd.args.get("left") or 0.0)
+                    tx = bx + fwd * math.cos(byaw) - lft * math.sin(byaw)
+                    ty = by + fwd * math.sin(byaw) + lft * math.cos(byaw)
+                thdg = float(cmd.args["heading"]) if "heading" in cmd.args else bhdg + float(cmd.args.get("turn") or 0.0)
+                if cmd.args.get("dry_run"):
+                    return ExecOutcome(True, f"Drive (dry run): base would end at ({tx:.3f}, {ty:.3f}) heading {thdg:.0f}")
+                dx, dy = tx - bx, ty - by
+                self.base = [tx, ty, thdg]
+                for st in self.arms.values():
+                    st["at"] = [st["at"][0] + dx, st["at"][1] + dy, st["at"][2]]
+                self.step += max(2, int(round(math.hypot(dx, dy) / 0.05)))
+                self._sync(force=True)
+                return ExecOutcome(True, f"Drive: base at ({tx:.3f}, {ty:.3f}) heading {thdg:.0f}")
+
+            if cmd.verb in ("arc", "push_arc"):
+                arm = cmd.args["arm"]
+                ang = float(cmd.args["angle"])
+                center = resolved_xyz or tuple(cmd.args.get("center") or (0.0, 0.0, self.TABLE_Z))
+                if cmd.args.get("dry_run"):
+                    return ExecOutcome(True, f"{cmd.verb} (dry run): reachable around {center} by {ang:.0f} deg")
+                st = self.arms[arm]
+                rad = math.radians(ang)
+                cx, cy, _ = center
+                rx, ry = st["at"][0] - cx, st["at"][1] - cy
+                nx = cx + rx * math.cos(rad) - ry * math.sin(rad)
+                ny = cy + rx * math.sin(rad) + ry * math.cos(rad)
+                return self._move_arm(arm, [nx, ny, st["at"][2]])
+
+            if cmd.verb == "rim_pick":
+                arm = cmd.args["arm"]
+                if cmd.args.get("dry_run"):
+                    return ExecOutcome(True, f"RimPick (dry run): reachable with {arm}")
+                tgt = resolved_xyz
+                if tgt is None and cmd.args.get("query"):
+                    hits = self._find_objs(str(cmd.args["query"]))
+                    if hits:
+                        tgt = tuple(hits[0].xyz)
+                if tgt is None:
+                    return ExecOutcome(False, "RimPick: target not found")
+                self._move_arm(arm, [float(tgt[0]), float(tgt[1]), float(tgt[2]) + 0.01])
+                st = self.arms[arm]
+                caught = None
+                for obj in self.objects:
+                    if obj.held_by is None and math.hypot(obj.xyz[0] - tgt[0], obj.xyz[1] - tgt[1]) <= 0.12:
+                        obj.held_by = arm
+                        caught = obj
+                        break
+                st["gripper"] = 0.25 if caught else 0.05
+                st["holding"] = caught is not None
+                lift = float(cmd.args.get("lift", 0.10))
+                if caught and lift > 0:
+                    self._move_arm(arm, [st["at"][0], st["at"][1], st["at"][2] + lift])
+                self._sync(force=True)
+                return ExecOutcome(
+                    bool(caught),
+                    f"RimPick: holding {caught.label!r} by rim" if caught else "RimPick: NOT holding",
+                    holding=st["holding"],
+                    data={"width_m": 0.02} if caught else {},
+                )
 
             if cmd.verb == "grip":
                 arm = cmd.args["arm"]
                 opening = cmd.args["opening"]
-                val = 1.0 if opening == "open" else 0.12 if opening == "close" else float(opening)
+                val = 1.0 if opening == "open" else 0.12 if opening in ("close", "light") else float(opening)
                 st = self.arms[arm]
                 st["gripper"] = val
                 self.step += 2
@@ -1749,7 +1877,7 @@ class MockRobotBackend(BaseRobotBackend):
 
             if cmd.verb == "home":
                 arm = cmd.args["arm"]
-                targets = ("left", "right") if arm == "both" else (arm,)
+                targets = self.profile.arms if arm == "both" else (arm,)
                 notes = []
                 for a in targets:
                     res = self._move_arm(a, list(self._home_pose[a]))
