@@ -38,18 +38,24 @@ rua-flow = "rua_flow.cli:main"
 [tool.setuptools]
 packages = [
   "rua_flow",
+  "rua_flow.backends",
+  "rua_flow._robodojo",
   "rua_flow.services",
+  "rua_flow.skills",
   "rua_flow.viewer",
-  "freefall",
-  "freefall.capture",
-  "freefall.decide",
-  "freefall.providers",
-  "freefall.safety",
+  "rua_flow._vendor",
+  "rua_flow._vendor.freefall",
+  "rua_flow._vendor.freefall.capture",
+  "rua_flow._vendor.freefall.decide",
+  "rua_flow._vendor.freefall.providers",
+  "rua_flow._vendor.freefall.safety",
 ]
 
 [tool.setuptools.package-dir]
 rua_flow = "rua_flow"
-freefall = "rua_flow/_vendor/freefall/src/freefall"
+"rua_flow._robodojo" = "integrations/robodojo"
+"rua_flow._vendor.freefall" = "rua_flow/_vendor/freefall/src/freefall"
 
 [tool.setuptools.package-data]
+"rua_flow._robodojo" = ["*.sh", "deploy.yml"]
 "rua_flow.viewer" = ["web/*"]

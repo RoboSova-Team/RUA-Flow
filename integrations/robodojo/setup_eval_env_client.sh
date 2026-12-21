@@ -30,10 +30,8 @@ if command -v conda >/dev/null 2>&1; then
         conda activate "${eval_env_conda_env}" 2>/dev/null || true
     fi
 fi
-# NVIDIA Isaac Sim EULA/telemetry defaults (override via env if desired)
-export ACCEPT_EULA="${ACCEPT_EULA:-Y}" OMNI_KIT_ACCEPT_EULA="${OMNI_KIT_ACCEPT_EULA:-YES}" PRIVACY_CONSENT="${PRIVACY_CONSENT:-N}" PYTHONNOUSERSITE=1
-export TMPDIR="${TMPDIR:-/tmp/${USER:-root}-rua-flow}"
-mkdir -p "${TMPDIR}"
+# shellcheck source=integrations/robodojo/launch_env.sh
+source "${here}/launch_env.sh"
 
 echo "[RUAFlow client] task=${task_name} seed=${seed} server=${policy_server_ip}:${policy_server_port}"
 

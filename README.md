@@ -28,7 +28,7 @@
 
 ---
 
-**RUA-Flow** is a real-time execution **harness** for Robot-Use Agents that decouples low-frequency sparse planning from a high-frequency asynchronous control loop. By streaming multi-step macro commands into a safety-gated local queue backed by closed-loop action primitives and compact 3D scene memory, RUA-Flow overlaps reasoning with actuation and cuts end-to-end latency, planner activations, and reasoning token consumption simultaneously.
+**RUA-Flow** is a real-time execution **harness** for Robot-Use Agents. It decouples sparse, low-frequency planning from high-frequency asynchronous control. As the model streams its output, RUA-Flow sends multi-step commands to a local queue with safety checks. Together with closed-loop action primitives and compact 3D scene memory, this lets the robot act while the model plans its next steps. The overlap reduces end-to-end latency, the number of planning turns, and reasoning token use.
 
 <a id="demos"></a>
 
@@ -55,7 +55,7 @@
   </tr>
 </table>
 
-<p align="center"><sub>Left: <code>HexaShell (low)</code> &nbsp;|&nbsp; Right: <code>RUA-Flow (low)</code>. Reconstructed from real event timestamps on a shared wall-clock timeline: frames pause with a <code>THINKING...</code> badge while waiting on the LLM and advance at true step timing during execution. Bottom bars show LLM waiting (amber), acting (blue), and perception overhead (gray).</sub></p>
+<p align="center"><sub><code>HexaShell (low)</code> on the left &nbsp;|&nbsp; <code>RUA-Flow (low)</code> on the right. We synchronized both replays on a shared wall-clock timeline using recorded event timestamps. Each view freezes and displays <code>THINKING...</code> while waiting for the model, then advances at the recorded pace of each action. The bars below show time spent waiting for the model (amber), executing actions (blue), and processing observations (gray).</sub></p>
 
 ---
 
@@ -63,7 +63,7 @@
 
 ## Performance
 
-We evaluate **RUA-Flow** against [HexaShell](https://github.com/HexaFuture/HexaShell) across `low` and `max` reasoning budgets on the 46-task [RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo) suite using `DeepSeek-V4.1-Flash-1214`. **RUA-Flow** outperforms `HexaShell` in both success rate and efficiency.
+We compared **RUA-Flow** with [HexaShell](https://github.com/HexaFuture/HexaShell) on the 46-task [RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo) suite using `DeepSeek-V4.1-Flash-1214`. We used the `low` reasoning budget for RUA-Flow and tested HexaShell with both `low` and `max`. In this comparison, **RUA-Flow** achieved a higher success rate and ran more efficiently.
 
 <p align="center">
   <picture>
@@ -73,7 +73,7 @@ We evaluate **RUA-Flow** against [HexaShell](https://github.com/HexaFuture/HexaS
   </picture>
 </p>
 
-<p align="center"><sub>Average time and planner turns are computed over passed tasks; reasoning tokens are averaged over all 46 tasks; ratios compare against <code>HexaShell (max)</code>.</sub></p>
+<p align="center"><sub>We averaged execution time and planning turns over successful tasks, and reasoning tokens over all 46 tasks. All ratios use <code>HexaShell (max)</code> as the baseline.</sub></p>
 
 ---
 
@@ -100,43 +100,34 @@ We evaluate **RUA-Flow** against [HexaShell](https://github.com/HexaFuture/HexaS
 
 ## Quick Start
 
-Requires **Python 3.11+** (`rua_flow/_vendor/freefall` uses stdlib `tomllib`). Offline tests and the standalone mock server work out of the box with no simulator or GPU. Full RoboDojo evaluation additionally requires sibling checkouts of [HexaShell](https://github.com/HexaFuture/HexaShell) and [RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo) plus a running **SAM3** perception server (configurable via `HEXASHELL_ROOT`, `ROBODOJO_ROOT`, and `RUA_FLOW_SAM3_URL`).
+### 1. Run an evaluation
+
+Set up Python 3.11+, [HexaShell](https://github.com/HexaFuture/HexaShell), SAM3, and the simulator for your chosen benchmark.
 
 ```bash
-# 1. Install package (bundles vendored freefall) or install core deps directly
-pip install -e .                 # or: pip install .  /  pip install -r requirements.txt
-# pip install -e ".[robodojo]"   # optional: RoboDojo / XPolicyLab bridge deps
-
-# 2. Check environment and run offline unit tests
-rua-flow doctor                  # or: python -m rua_flow.cli doctor
-python tests/test_core.py
-
-# 3. Start standalone offline mock server and verify health
-bash scripts/run_mock.sh
-# In another terminal:
-curl http://127.0.0.1:18765/api/health
+pip install -e ".[robodojo]"
+rua-flow run --dataset robodojo --task stack_blocks --gpu 0
+rua-flow run --dataset robocasa --task CloseFridge --gpu 0
+rua-flow run --dataset libero --task libero_goal_swap_t3 --gpu 0
 ```
 
-To evaluate on **RoboDojo** with a multimodal planner, copy `.env.example` outside the repository (keeping secrets out of git), fill in your endpoint and API key, and launch (note: `run_robodojo.sh` defaults `ACCEPT_EULA=Y` for NVIDIA Isaac Sim, overridable via env; optional `rua_flow/services/valen_server.py` uses `trust_remote_code=True` — load trusted checkpoints only):
+Set the path to the simulator's Python interpreter as shown in [`.env.example`](.env.example), or pass it with `--python`. See `rua-flow run --help` for all datasets and options.
 
-```bash
-mkdir -p ~/.config/rua-flow
-cp .env.example ~/.config/rua-flow/env && chmod 600 ~/.config/rua-flow/env
+### 2. Extend RUA-Flow
 
-bash scripts/run_robodojo.sh stack_blocks 0 0   # [TASK] [SEED] [GPU]
-bash scripts/run_viewer.sh 7873                 # optional zero-dependency replay viewer
-```
+- To replace the default `demo` provider, export the model settings in [`.env.example`](.env.example). To add a skill, use [`pick`](rua_flow/skills/pick_place.py) as a template and [register the skill](rua_flow/skills/__init__.py).
+- Register robot profiles in [profiles.py](rua_flow/profiles.py). To add a benchmark, implement support in the [HexaShell backend](rua_flow/backends/hexashell_bench.py) and add it to the [CLI](rua_flow/cli.py) choices for `--dataset`.
 
 <details>
 <summary>Repository layout</summary>
 
 ```text
-rua_flow/                # Core package (planner, async session, skills, perception, safety, CLI, viewer, services, _vendor/freefall)
+rua_flow/                # Core package
 integrations/robodojo/   # RoboDojo XPolicyLab policy bridge (RUAFlow)
-scripts/                 # Launchers (run_mock.sh, run_robodojo.sh, run_viewer.sh, valen_service.sh) & bench_one.py
+scripts/                 # Launchers (run_mock.sh, run_robodojo.sh, run_viewer.sh, valen_service.sh) and bench_one.py
 tests/                   # Offline unit and integration tests (test_core.py)
-assets/                  # Visual figures, logos, and rollout comparison GIFs
-.env.example             # Environment template
+assets/                  # Figures, logos, and comparison GIFs
+.env.example             # Environment variable template
 ```
 
 </details>
@@ -147,7 +138,7 @@ assets/                  # Visual figures, logos, and rollout comparison GIFs
 
 ## Limitations
 
-**RUA-Flow** is an early research prototype focused on reducing waiting and interaction overhead between planning and execution. Significant room remains to improve real-time reactivity and robustness, which we continue to explore.
+**RUA-Flow** is an early research prototype. Our current focus is reducing delays and communication overhead between planning and execution. Real-time responsiveness still needs improvement and remains a focus of our work.
 
 ---
 

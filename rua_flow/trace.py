@@ -9,12 +9,14 @@ import threading
 import time
 from pathlib import Path
 
-from .env import env_str
 from typing import Any, Sequence
+
+from .env import env_str
+from .redact import redact_text
 
 _SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _valen_lock = threading.Lock()
-_valen_seq = 0
+_valen_seq_by_dir: dict[str, int] = {}
 
 
 def get_trace_dir() -> Path | None:
@@ -58,18 +60,19 @@ def save_frames(trace_dir: Path, prefix: str, images: Sequence[Any]) -> list[dic
 
 def _json_safe(obj: Any, *, depth: int = 0) -> Any:
     if depth > 6:
-        return str(obj)[:300]
+        return redact_text(str(obj))[:300]
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, str):
-        return obj if len(obj) <= 20000 else obj[:20000] + f"... [+{len(obj) - 20000} chars]"
+        cleaned = redact_text(obj)
+        return cleaned if len(cleaned) <= 20000 else cleaned[:20000] + f"... [+{len(cleaned) - 20000} chars]"
     if isinstance(obj, bytes):
         return f"<bytes:{len(obj)}>"
     if isinstance(obj, dict):
         return {str(k): _json_safe(v, depth=depth + 1) for k, v in obj.items() if str(k) not in ("jpeg", "pixels")}
     if isinstance(obj, (list, tuple)):
         return [_json_safe(v, depth=depth + 1) for v in obj[:200]]
-    return str(obj)[:300]
+    return redact_text(str(obj))[:300]
 
 
 def write_json(trace_dir: Path, filename: str, payload: dict[str, Any]) -> None:
@@ -92,6 +95,11 @@ class TracingDecider:
     def name(self) -> str:
         return str(getattr(self.inner, "name", type(self.inner).__name__))
 
+    async def aclose(self) -> None:
+        close_fn = getattr(self.inner, "aclose", None)
+        if callable(close_fn):
+            await close_fn()
+
     async def decide(
         self,
         questions: list[Any],
@@ -100,13 +108,13 @@ class TracingDecider:
         images: Sequence[Any] = (),
         state: dict[str, Any] | None = None,
     ) -> list[Any]:
-        global _valen_seq
         t_dir = get_trace_dir()
         if t_dir is None:
             return await self.inner.decide(questions, text=text, images=images, state=state)
+        dir_key = str(t_dir.resolve())
         with _valen_lock:
-            _valen_seq += 1
-            seq = _valen_seq
+            seq = _valen_seq_by_dir.get(dir_key, 0) + 1
+            _valen_seq_by_dir[dir_key] = seq
         t0 = time.time()
         saved_imgs = save_frames(t_dir, f"valen_{seq:04d}", images)
         q_rows = [
@@ -156,7 +164,7 @@ class TracingDecider:
         except Exception as exc:
             record["t_end"] = round(time.time(), 3)
             record["elapsed_ms"] = round((record["t_end"] - t0) * 1000.0, 2)
-            record["error"] = str(exc)[:400]
+            record["error"] = redact_text(str(exc))[:400]
             write_json(t_dir, f"valen_{seq:04d}.json", record)
             raise
 

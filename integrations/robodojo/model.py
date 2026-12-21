@@ -17,6 +17,7 @@ from XPolicyLab.model_template import ModelTemplate  # noqa: E402
 
 from rua_flow.backend import HexaShellBackend  # noqa: E402
 from rua_flow.env import env_bool, env_opt, env_raw, env_str  # noqa: E402
+from rua_flow.redact import redact_text, redact_url  # noqa: E402
 from rua_flow.safety import RobotKillSwitch  # noqa: E402
 from rua_flow.server import ControlServer  # noqa: E402
 from rua_flow.session import RUASession  # noqa: E402
@@ -84,8 +85,8 @@ class Model(ModelTemplate):
         api_desc = self.server.url if self.server is not None else "disabled"
         print(
             f"[RUAFlow] Headless API: {api_desc} "
-            f"(mode={mode}, provider={provider}, reasoning_effort={reasoning_effort or 'default'}, "
-            f"decider={decider}, max_turns={max_turns}, max_seconds={int(max_seconds)}, sam3={sam3_url})",
+            f"(mode={mode}, provider={redact_text(provider)}, reasoning_effort={reasoning_effort or 'default'}, "
+            f"decider={redact_text(decider)}, max_turns={max_turns}, max_seconds={int(max_seconds)}, sam3={redact_url(sam3_url)})",
             flush=True,
         )
 
@@ -93,13 +94,13 @@ class Model(ModelTemplate):
         self.last_obs = {}
         if self.debug:
             return
-        try:
-            self.session.call_sync(self.session.stop("episode reset"), timeout=3.0)
-        except Exception:
-            pass
-        self.kill_switch.reset()
+        self.session.call_sync(self.session.stop("episode reset"), timeout=3.0)
         self.bridge.abandon()
+        # Abandon first to release a blocked bridge call. A timeout must leave
+        # the switch latched rather than hand the next episode to the old worker.
+        self.session.call_sync(self.session.wait_stopped(), timeout=max(3.0, self.poll_s + 1.0))
         self.bridge = Bridge(self.poll_s)
+        self.session.call_sync(self.session.resume(), timeout=3.0)
         with self._attach_lock:
             self._attached = False
 
@@ -131,8 +132,9 @@ class Model(ModelTemplate):
                     print(f"[RUAFlow] Auto-start finished: {res}", flush=True)
                     bridge.finish()
         except Exception:
-            print("[RUAFlow] failed to attach episode:\n" + traceback.format_exc(), flush=True)
-            self.session.emit("episode.error", {"error": traceback.format_exc()})
+            tb = redact_text(traceback.format_exc())
+            print("[RUAFlow] failed to attach episode:\n" + tb, flush=True)
+            self.session.emit("episode.error", {"error": tb})
 
     def get_action(self) -> list[Any]:
         if self.debug:

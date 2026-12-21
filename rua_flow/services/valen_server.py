@@ -23,6 +23,9 @@ import torch
 from transformers import AutoModel
 
 
+MAX_BODY_BYTES = 25 * 1024 * 1024
+
+
 class _ValenHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -65,7 +68,6 @@ class _Handler(BaseHTTPRequestHandler):
             {
                 "ok": st["model"] is not None,
                 "model": Path(st["model_path"]).name,
-                "model_path": st["model_path"],
                 "device": device,
                 "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
                 "gpu_name": gpu_name,
@@ -85,6 +87,19 @@ class _Handler(BaseHTTPRequestHandler):
         st = self.server.state  # type: ignore[attr-defined]
         try:
             length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            return
+        if length < 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            return
+        if length > MAX_BODY_BYTES:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"},
+            )
+            return
+        try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON: {exc}"})

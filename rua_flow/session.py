@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import AsyncIterator, Iterator, MutableMapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 import math
 import re
 import threading
@@ -11,12 +15,9 @@ import time
 import uuid
 from typing import Any
 
-from freefall.decide.base import Question
-from .redact import redact_text as redact
-
-from .backend import BaseRobotBackend, CAMERAS
+from ._vendor.freefall.decide.base import Question
+from .backend import BaseRobotBackend, ExecOutcome
 from .commands import Rejected, RobotCommand, parse_line
-from .env import env_bool, env_str
 from .decider import (
     RISKY_OBJECT_WORDS,
     RobotLocalDecider,
@@ -25,6 +26,7 @@ from .decider import (
     needs_replan,
     step_done,
 )
+from .env import env_bool, env_str
 from .perception import GRASP_SUBPART_QUERIES, extract_target_queries, needs_refine
 from .planner import (
     DemoRobotProvider,
@@ -38,8 +40,9 @@ from .planner import (
     make_provider,
     run_planner_loop,
 )
+from .redact import redact_text as redact
 from .safety import RobotKillSwitch, RobotSafetyGate, SafetyPolicy
-from .skills import SKILL_VERBS, execute_skill
+from .skills import DEFAULT_SKILL_REGISTRY, execute_skill
 from .trace import maybe_wrap_decider
 
 MODES = ("dry-run", "live")
@@ -60,6 +63,64 @@ _RELEASE_TASK_RE = re.compile(
 _KEEP_HOLD_RE = re.compile(r"\b(?:and\s+hold|pick\s+up\b[^.]{0,40}\bby\s+\d+\s*cm)\b", re.I)
 _FIST_TASK_RE = re.compile(r"\b(?:press|pressing|push|pushing|tap|tapping|poke|button|switch|lever|sweep|slide|strike|close\s+the\s+lid)\b", re.I)
 _HOME_DIST_MM_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*mm\b[^\n]*\bfrom home\b", re.I)
+
+
+@dataclass
+class HeldObjectState:
+    """Consolidated per-arm metadata for a currently held object."""
+
+    hang_m: float | None = None
+    above_m: float | None = None
+    pitch_deg: float | None = None
+    grasp_offset_xy: tuple[float, float] | None = None
+    width_m: float | None = None
+    grasp_yaw: float | None = None
+
+    def is_empty(self) -> bool:
+        return (
+            self.hang_m is None
+            and self.above_m is None
+            and self.pitch_deg is None
+            and self.grasp_offset_xy is None
+            and self.width_m is None
+            and self.grasp_yaw is None
+        )
+
+
+class _HeldFieldView(MutableMapping[str, Any]):
+    """Dict-like field proxy over `dict[str, HeldObjectState]` keeping legacy per-field attributes in sync."""
+
+    def __init__(self, store: dict[str, HeldObjectState], attr: str) -> None:
+        self._store = store
+        self._attr = attr
+
+    def __getitem__(self, key: str) -> Any:
+        st = self._store.get(key)
+        val = None if st is None else getattr(st, self._attr)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        st = self._store.get(key)
+        if st is None:
+            st = HeldObjectState()
+            self._store[key] = st
+        setattr(st, self._attr, value)
+
+    def __delitem__(self, key: str) -> None:
+        st = self._store.get(key)
+        if st is None or getattr(st, self._attr) is None:
+            raise KeyError(key)
+        setattr(st, self._attr, None)
+        if st.is_empty():
+            self._store.pop(key, None)
+
+    def __iter__(self) -> Iterator[str]:
+        return (k for k, st in self._store.items() if getattr(st, self._attr) is not None)
+
+    def __len__(self) -> int:
+        return sum(1 for st in self._store.values() if getattr(st, self._attr) is not None)
 
 
 class RUASession:
@@ -83,6 +144,7 @@ class RUASession:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
         self.backend = backend
+        self.profile = backend.profile
         self.kill_switch = kill_switch
         self.mode = mode
         self.provider_spec = provider_spec
@@ -92,7 +154,7 @@ class RUASession:
         self.max_turns = default_max_turns() if max_turns is None else int(max_turns)
         self.max_seconds = default_max_seconds() if max_seconds is None else float(max_seconds)
         self.config_path = config_path
-        self.gate = RobotSafetyGate(policy or SafetyPolicy())
+        self.gate = RobotSafetyGate(policy or SafetyPolicy.from_profile(self.profile))
         self.ff_config = build_freefall_config(
             provider=provider_spec, decider=decider_spec, base_url=base_url, config_path=config_path
         )
@@ -124,25 +186,43 @@ class RUASession:
         self.minimal_images: bool = env_bool("MINIMAL_IMAGES", self.compact_kv)
         self.head_edge: int = int(env_str("HEAD_EDGE", "640"))
         self.wrist_edge: int = int(env_str("WRIST_EDGE", "640"))
-        self.model_terminated: bool = env_bool("MODEL_TERMINATED", True)
+        self.model_terminated: bool = env_bool("MODEL_TERMINATED", not bool(self.profile.env_terminated))
         self._want_wrist_cams: set[str] = set()
         self._last_active_arm: str | None = None
         self._turn_mutating_count: int = 0
         self._turn_percep_count: int = 0
+        self._turn_probe_count: int = 0
+        self._last_measured_spot: str | None = None
         self._total_mutating_count: int = 0
         self._start_arm_poses: dict[str, tuple[float, float, float]] = {}
         self._last_failed_close: dict[str, tuple[tuple[float, float, float], float]] = {}
         self._last_goto_descent: dict[str, bool] = {}
-        self._held_hang_m: dict[str, float] = {}
-        self._held_above_m: dict[str, float] = {}
-        self._held_pitch_deg: dict[str, float] = {}
+        self._held: dict[str, HeldObjectState] = {}
+        self._held_hang_m: MutableMapping[str, float] = _HeldFieldView(self._held, "hang_m")
+        self._held_above_m: MutableMapping[str, float] = _HeldFieldView(self._held, "above_m")
+        self._held_pitch_deg: MutableMapping[str, float] = _HeldFieldView(self._held, "pitch_deg")
+        self._held_grasp_offset_xy: MutableMapping[str, tuple[float, float]] = _HeldFieldView(self._held, "grasp_offset_xy")
+        self._held_width_m: MutableMapping[str, float] = _HeldFieldView(self._held, "width_m")
+        self._held_grasp_yaw: MutableMapping[str, float] = _HeldFieldView(self._held, "grasp_yaw")
+        self._last_aligned_xyz: dict[str, tuple[float, float, float]] = {}
+        self._fixture_cache: dict[str, dict[str, Any]] = {}
         self._stack_top_z: dict[int, tuple[float, float, float]] = {}
         self._home_fail_streak: dict[str, tuple[int, tuple[float, float, float]]] = {}
+        self._stall_points: list[tuple[float, float, float, str]] = []
+        self._zero_step_turns: int = 0
+        self._last_turn_step: int = -1
+        self._turn_percep_streak: int = 0
 
         self._ev_lock = threading.Lock()
         self._events: list[dict[str, Any]] = []
         self._ev_seq = 0
         self._active_task: asyncio.Task[RunResult] | None = None
+        self._runner_started = False
+        self._dispatch_lock = asyncio.Lock()
+        self._dispatch_owner: ContextVar[asyncio.Task[Any] | None] = ContextVar("dispatch_owner", default=None)
+        self._dispatch_count = 0
+        self._dispatch_idle = asyncio.Event()
+        self._dispatch_idle.set()
         self._task_seq: int = 0
         self._active_task_id: int | None = None
         self._active_request: str = ""
@@ -176,10 +256,35 @@ class RUASession:
         finally:
             loop.close()
 
+    def get_held(self, arm: str) -> HeldObjectState | None:
+        return self._held.get(str(arm))
+
+    def clear_held(self, arm: str) -> None:
+        self._held.pop(str(arm), None)
+
+    def clear_all_held(self) -> None:
+        self._held.clear()
+
+    async def _close_deciders(self) -> None:
+        for dec in (self.decider, self.done_verifier):
+            if dec is None:
+                continue
+            close_fn = getattr(dec, "aclose", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
+
     def close(self) -> None:
         if self._loop is not None and self._loop.is_running():
             try:
                 self.call_sync(self.stop("session closed"), timeout=2.0)
+                self.call_sync(self.wait_stopped(), timeout=2.0)
+            except Exception:
+                pass
+            try:
+                self.call_sync(self._close_deciders(), timeout=2.0)
             except Exception:
                 pass
             self._loop.call_soon_threadsafe(self._loop.stop)
@@ -198,6 +303,7 @@ class RUASession:
             if kind == "planner.turn_start":
                 self._turn_mutating_count = 0
                 self._turn_percep_count = 0
+                self._turn_probe_count = 0
             elif kind == "task.start":
                 self._total_mutating_count = 0
             self._events.append(ev)
@@ -221,18 +327,22 @@ class RUASession:
             "max_seconds": self.max_seconds,
             "stopped": self.kill_switch.stopped,
             "stop_reason": self.kill_switch.reason,
-            "busy": self._active_task is not None and not self._active_task.done(),
+            "stopping": self.stopping,
+            "busy": self._task_running,
+            "pending_requests": self._dispatch_count,
             "active_task_id": self._active_task_id,
             "last_run": self._last_run,
             "robot": self.backend.state_snapshot(),
             "event_seq": self._ev_seq,
         }
 
-    def observe(self, *, cam: str = "head", include_image: bool = True, include_all: bool = False) -> dict[str, Any]:
+    def observe(self, *, cam: str | None = None, include_image: bool = True, include_all: bool = False) -> dict[str, Any]:
         payload = self.state_dict()
+        primary = self.profile.primary_cam
+        req_cam = cam or primary
         if include_all:
             imgs: dict[str, dict[str, Any]] = {}
-            for name in (*CAMERAS, "overlay"):
+            for name in (*self.profile.cameras, "overlay"):
                 f = self.backend.latest_frame(name)
                 if f is not None:
                     imgs[name] = {
@@ -245,9 +355,9 @@ class RUASession:
                     }
             payload["images"] = imgs
         elif include_image:
-            f = self.backend.latest_frame(cam) or self.backend.latest_frame("head")
+            f = self.backend.latest_frame(req_cam) or self.backend.latest_frame(primary)
             if f is not None:
-                payload["cam"] = cam
+                payload["cam"] = req_cam
                 payload["width"] = f.width
                 payload["height"] = f.height
                 payload["changed"] = f.changed
@@ -255,9 +365,21 @@ class RUASession:
                 payload["jpeg"] = base64.b64encode(f.jpeg).decode("ascii")
         return payload
 
+    @property
+    def _task_running(self) -> bool:
+        return self._active_task is not None and not self._active_task.done()
+
+    def _require_idle(self) -> None:
+        if self._task_running:
+            raise RuntimeError("a task is already running; call /api/stop first")
+        if not self._dispatch_idle.is_set():
+            raise RuntimeError("session has pending commands; wait for them to finish")
+
     async def set_mode(self, mode: str) -> dict[str, Any]:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+        if mode != self.mode:
+            self._require_idle()
         self.mode = mode
         self.emit("session.mode", {"mode": mode})
         return {"mode": self.mode}
@@ -272,6 +394,7 @@ class RUASession:
         max_turns: int | None = None,
         max_seconds: float | None = None,
     ) -> dict[str, Any]:
+        self._require_idle()
         if provider is not None and provider.strip():
             self.provider_spec = provider.strip()
         if decider is not None and decider.strip():
@@ -284,10 +407,18 @@ class RUASession:
             self.max_turns = int(max_turns)
         if max_seconds is not None:
             self.max_seconds = float(max_seconds)
+        old_decider = self.decider
         self.ff_config = build_freefall_config(
             provider=self.provider_spec, decider=self.decider_spec, base_url=self.base_url, config_path=self.config_path
         )
         self.decider = maybe_wrap_decider(make_decider(self.decider_spec, self.ff_config))
+        close_fn = getattr(old_decider, "aclose", None)
+        if callable(close_fn):
+            async with self._command_scope():
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
         self.emit(
             "session.config",
             {
@@ -307,15 +438,30 @@ class RUASession:
         }
 
     # -- kill switch -----------------------------------------------------------------------------
+    @property
+    def stopping(self) -> bool:
+        return self.kill_switch.stopped and (not self._dispatch_idle.is_set() or self._task_running)
+
+    async def wait_stopped(self) -> None:
+        """Wait for the planner and any direct commands to release the backend."""
+        task = self._active_task
+        if task is not None and not task.done():
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+        await self._dispatch_idle.wait()
+
     async def stop(self, reason: str = "stopped") -> dict[str, Any]:
         self.kill_switch.trigger(reason)
         task = self._active_task
-        if task is not None and not task.done():
+        # A task cancelled before its first poll cannot report task.end.
+        # In that case _runner sees the latched switch on entry.
+        if self._runner_started and task is not None and not task.done() and not task.cancelling():
             task.cancel()
         self.emit("safety.stop", {"reason": reason})
-        return {"stopped": True, "reason": reason}
+        return {"stopped": True, "stopping": self.stopping, "reason": reason}
 
     async def resume(self) -> dict[str, Any]:
+        if self.stopping:
+            raise RuntimeError("stop in progress; wait for stopping=false before resuming")
         self.kill_switch.reset()
         self.emit("safety.resume", {})
         return {"stopped": False}
@@ -339,7 +485,67 @@ class RUASession:
             return await self._fallback_decider.decide(questions, text=text, images=images, state=state)
 
     # -- command execution & safety gate ---------------------------------------------------------
+    @staticmethod
+    async def backend_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        # Cancelling an asyncio waiter does not stop the worker thread. Keep the
+        # switch latched until the old call has actually left the backend.
+        job = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            await asyncio.gather(job, return_exceptions=True)
+            raise
+
+    async def _execute_backend(
+        self, cmd: RobotCommand, xyz: tuple[float, float, float] | None, yaw: float | None,
+    ) -> ExecOutcome:
+        def execute() -> ExecOutcome:
+            if self.kill_switch.stopped:
+                return ExecOutcome(False, self.kill_switch.reason or "stopped", interrupted=True)
+            return self.backend.execute(cmd, xyz, yaw)
+
+        return await self.backend_call(execute)
+
+    @asynccontextmanager
+    async def _command_scope(self, *, planner: bool = False) -> AsyncIterator[None]:
+        """Serialize whole requests, including pose resolution, checks, execution and feedback."""
+        task = asyncio.current_task()
+        # Skills and refine await their own subcommands in the same task.
+        # A different task must never inherit this permission.
+        owner = self._dispatch_owner.get()
+        if owner is not None:
+            if task is not owner:
+                # Waiting for our parent to unlock while it awaits us would deadlock.
+                raise RuntimeError("await nested commands directly in the owning task")
+            yield
+            return
+        if not planner and self._task_running:
+            raise RuntimeError("planner owns this session; stop the task before manual control")
+        # Count waiters before acquiring the lock. Resume must not release a
+        # pre-stop waiter into a new episode, even if the owner just finished.
+        self._dispatch_count += 1
+        self._dispatch_idle.clear()
+        try:
+            async with self._dispatch_lock:
+                token = self._dispatch_owner.set(task)
+                try:
+                    yield
+                finally:
+                    self._dispatch_owner.reset(token)
+        finally:
+            self._dispatch_count -= 1
+            if not self._dispatch_count:
+                self._dispatch_idle.set()
+
     async def dispatch_command(self, cmd: RobotCommand) -> dict[str, Any]:
+        async with self._command_scope():
+            return await self._dispatch_command(cmd)
+
+    async def _planner_command(self, cmd: RobotCommand) -> dict[str, Any]:
+        async with self._command_scope(planner=True):
+            return await self.dispatch_command(cmd)
+
+    async def _dispatch_command(self, cmd: RobotCommand) -> dict[str, Any]:
         if self.kill_switch.stopped:
             return {
                 "status": "stopped",
@@ -375,7 +581,7 @@ class RUASession:
             step_before = int(snap.get("step") or 0)
             self.emit("exec.start", {"command": cmd.describe(), "verb": "scan", "queries": queries})
             t_exec = time.perf_counter()
-            res = await asyncio.to_thread(self.backend.scan_scene, queries, probe_subparts=probe)
+            res = await self.backend_call(self.backend.scan_scene, queries, probe_subparts=probe)
             exec_ms = round((time.perf_counter() - t_exec) * 1000.0, 2)
             self.emit(
                 "exec.done",
@@ -396,7 +602,7 @@ class RUASession:
             full_summary = str(res.get("summary") or "") + (f"\n{detail_lines}" if detail_lines else "")
             return {"status": "ok" if res.get("ok") else "failed", "summary": full_summary, "data": res}
 
-        if cmd.verb in SKILL_VERBS:
+        if DEFAULT_SKILL_REGISTRY.get(cmd.verb) is not None:
             if not self.enable_skills:
                 return {"status": "error", "summary": f"skill {cmd.verb!r} is disabled (use raw goto/grip)", "abort_turn": True}
             return await execute_skill(self, cmd)
@@ -461,7 +667,7 @@ class RUASession:
             }
         if cmd.verb == "done":
             text = cmd.args.get("text") or ""
-            latest_head = self.backend.latest_frame("head")
+            latest_head = self.backend.latest_frame(self.profile.primary_cam)
             done_images = [f for f in (self._start_head_frame, latest_head) if f is not None] or self._planner_images()
             hist = "\n".join(f"- {h}" for h in self._recent_exec[-10:]) or "(none)"
             done_ctx = (
@@ -546,16 +752,35 @@ class RUASession:
                                 if dist_h > 0.08:
                                     far.append(f"{a} ({dist_h*100:.0f}cm away)")
                         if far:
-                            proprio_reason = f"Task requires returning arms to starting poses ({', '.join(far)}); run `home both` first."
-                need_recheck = self.spec_done_recheck and (speculative or unseen_percep or no_motion_yet or bool(proprio_reason))
+                            home_cmd = "home" if self.profile.is_single_arm else "home both"
+                            proprio_reason = f"Task requires returning arms to starting poses ({', '.join(far)}); run `{home_cmd}` first."
+                env_running_nudge = (
+                    self.spec_done_recheck
+                    and self.mode != "dry-run"
+                    and (not self.model_terminated)
+                    and bool(snap.get("connected", True))
+                )
+                need_recheck = self.spec_done_recheck and (
+                    speculative or unseen_percep or no_motion_yet or bool(proprio_reason) or env_running_nudge
+                )
                 verified = self.mode == "dry-run" or not need_recheck
                 out_done: dict[str, Any] = {
                     "status": "done" if verified else "recheck",
-                    "summary": proprio_reason or f"{text} (decider=off speculative={speculative} percep={unseen_percep} no_motion={no_motion_yet})",
+                    "summary": proprio_reason or (
+                        "Episode still running in auto-stop simulator; task not complete yet."
+                        if env_running_nudge and not (speculative or unseen_percep or no_motion_yet)
+                        else f"{text} (decider=off speculative={speculative} percep={unseen_percep} no_motion={no_motion_yet})"
+                    ),
                     "verified": verified,
                 }
                 if proprio_reason:
                     out_done["recheck_msg"] = f"PROPRIO CHECK: {proprio_reason} Fix it before calling `done`."
+                elif env_running_nudge:
+                    out_done["recheck_msg"] = (
+                        "ENV AUTO-STOP CHECK: The episode is still running, so the simulator has NOT marked the task complete yet "
+                        "(it stops automatically the moment the task succeeds). Inspect the latest image carefully and continue "
+                        "acting to complete or fix the task; only emit `done` again if truly stuck."
+                    )
                 return out_done
             ans = await self._safe_decide([step_done()], text=done_ctx, images=done_images, state=done_state)
             prob = ans[0].probability if ans else 1.0
@@ -579,26 +804,81 @@ class RUASession:
             }
 
         if cmd.verb == "look":
-            cams_req = str(cmd.args.get("cams") or "head")
-            if cams_req in ("left_wrist", "right_wrist"):
+            cams_req = str(cmd.args.get("cams") or self.profile.primary_cam)
+            all_wrists = self.profile.all_wrist_cams()
+            if cams_req in all_wrists:
                 self._want_wrist_cams.add(cams_req)
             elif cams_req == "all":
-                self._want_wrist_cams.update(("left_wrist", "right_wrist"))
+                self._want_wrist_cams.update(all_wrists)
         elif cmd.verb in ("scan", "find", "measure", "refine", "to_world", "to_pixel"):
             self._turn_percep_count += 1
+            if cmd.verb in ("to_world", "to_pixel"):
+                self._turn_probe_count += 1
+                if self._turn_probe_count > 4:
+                    return {
+                        "status": "ok",
+                        "summary": "Capped >4 pixel probes in one turn — act on your already-measured coordinates.",
+                        "abort_turn": False,
+                    }
+        elif cmd.args.get("dry_run") is True:
+            self._turn_percep_count += 1
+            self._turn_probe_count += 1
+            if self._turn_probe_count > 4:
+                return {
+                    "status": "ok",
+                    "summary": "Capped >4 dry_run/pixel probes in one turn — execute a concrete motion.",
+                    "abort_turn": False,
+                }
         elif cmd.mutating:
             self._turn_mutating_count += 1
             self._total_mutating_count += 1
-            if cmd.verb in ("goto", "grip") and cmd.args.get("arm") in ("left", "right"):
+            if cmd.verb in ("goto", "grip", "arc", "push_arc", "rim_pick") and cmd.args.get("arm") in self.profile.arms:
                 self._last_active_arm = str(cmd.args["arm"])
 
         resolved_xyz = None
         auto_yaw = None
+        exec_cmd = cmd
         if cmd.verb == "goto":
             resolved_xyz, auto_yaw, err = self.backend.resolve_goto_xyz(cmd)
             if err is not None:
                 self.emit("safety.verdict", {"command": cmd.describe(), "kind": "deny", "reason": err, "rule": "resolve"})
                 return {"status": "error", "summary": err, "abort_turn": True}
+        elif cmd.verb == "drive":
+            d_args = dict(cmd.args)
+            for key in ("to", "about"):
+                val = d_args.get(key)
+                if isinstance(val, str) and val.startswith("@"):
+                    pt, err = self.backend.resolve_point_ref(val)
+                    if err is not None or pt is None:
+                        self.emit("safety.verdict", {"command": cmd.describe(), "kind": "deny", "reason": str(err), "rule": "resolve"})
+                        return {"status": "error", "summary": str(err), "abort_turn": True}
+                    d_args[key] = (pt[0], pt[1])
+            exec_cmd = RobotCommand("drive", d_args, cmd.raw)
+        elif cmd.verb in ("arc", "push_arc"):
+            if "center" in cmd.args:
+                resolved_xyz = tuple(float(v) for v in cmd.args["center"])
+            elif "ref" in cmd.args:
+                resolved_xyz, err = self.backend.resolve_point_ref(str(cmd.args["ref"]))
+                if err is not None or resolved_xyz is None:
+                    self.emit("safety.verdict", {"command": cmd.describe(), "kind": "deny", "reason": str(err), "rule": "resolve"})
+                    return {"status": "error", "summary": str(err), "abort_turn": True}
+        elif cmd.verb == "rim_pick":
+            if "xyz" in cmd.args:
+                resolved_xyz = tuple(float(v) for v in cmd.args["xyz"])
+            elif "ref" in cmd.args:
+                resolved_xyz, err = self.backend.resolve_point_ref(str(cmd.args["ref"]))
+                if err is not None or resolved_xyz is None:
+                    self.emit("safety.verdict", {"command": cmd.describe(), "kind": "deny", "reason": str(err), "rule": "resolve"})
+                    return {"status": "error", "summary": str(err), "abort_turn": True}
+
+        gate_xyz = resolved_xyz
+        if cmd.verb == "rim_pick" and cmd.mutating:
+            try:
+                gate_xyz = await self.backend_call(self.backend.preview_rim_pick, cmd, resolved_xyz)
+            except Exception as exc:
+                reason = redact(str(exc))[:240]
+                self.emit("safety.verdict", {"command": cmd.describe(), "kind": "deny", "reason": reason, "rule": "rim_preview"})
+                return {"status": "deny", "summary": reason, "abort_turn": True}
 
         robot_state = self.backend.state_snapshot()
         target_label = self.backend.resolve_ref_label(cmd) if cmd.verb == "goto" else None
@@ -606,9 +886,9 @@ class RUASession:
         gate_images = self._decider_images(cmd.args.get("arm")) if use_pre_decider else []
         t_gate = time.perf_counter()
         verdict = await self.gate.check(
-            cmd,
+            exec_cmd,
             state=robot_state,
-            resolved_xyz=resolved_xyz,
+            resolved_xyz=gate_xyz,
             decider=self.decider if use_pre_decider else None,
             images=gate_images,
             mode=self.mode,
@@ -619,7 +899,7 @@ class RUASession:
         if cmd.mutating and self.mode == "dry-run":
             note = verdict.reason
             if cmd.verb == "goto" and resolved_xyz is not None and verdict.kind != "deny":
-                ok_prev, prev_msg = await asyncio.to_thread(self.backend.preview_goto, cmd, resolved_xyz, auto_yaw)
+                ok_prev, prev_msg = await self.backend_call(self.backend.preview_goto, cmd, resolved_xyz, auto_yaw)
                 note = f"{verdict.kind}: {verdict.reason} | {prev_msg}"
                 if not ok_prev:
                     verdict.dry_run_note = prev_msg
@@ -637,7 +917,7 @@ class RUASession:
 
         # Guard against repeating `grip close` at the exact same pose after a failed/NOT-closed grasp.
         is_close_req = cmd.verb == "grip" and (
-            cmd.args.get("opening") == "close"
+            cmd.args.get("opening") in ("close", "light")
             or (isinstance(cmd.args.get("opening"), (int, float)) and float(cmd.args["opening"]) <= 0.25)
         )
         if is_close_req and self.same_pose_close_guard and self.mode != "dry-run":
@@ -658,7 +938,7 @@ class RUASession:
         # Guard against repeating stuck `home <arm>` calls from the exact same pose.
         if cmd.verb == "home" and self.mode != "dry-run":
             h_req = str(cmd.args.get("arm") or "both")
-            h_arms = ("left", "right") if h_req == "both" else (h_req,)
+            h_arms = self.profile.arms if h_req == "both" else (h_req,)
             for ha in h_arms:
                 prev_hf = self._home_fail_streak.get(ha)
                 ast_h = (robot_state.get("arms") or {}).get(ha) or {}
@@ -670,10 +950,16 @@ class RUASession:
                         self.emit("safety.verdict", {"command": cmd.describe(), "kind": "deny", "reason": msg, "rule": "stuck_home", "mode": self.mode})
                         return {"status": "deny", "summary": f"DENIED (stuck_home): {msg}", "abort_turn": True}
 
-        # Pre-condition unreachable `pitch=90` moves using ARX X5 reach limits (skip on dry_run).
+        # Pre-condition unreachable `pitch=90` moves using ARX X5 reach limits (RoboDojo only; skip on dry_run).
         pre_pitch_note = ""
-        exec_cmd = cmd
-        if self.pre_pitch_guard and cmd.verb == "goto" and not cmd.args.get("dry_run") and resolved_xyz is not None and self.mode != "dry-run":
+        if (
+            self.pre_pitch_guard
+            and self.profile.name == "robodojo"
+            and cmd.verb == "goto"
+            and not cmd.args.get("dry_run")
+            and resolved_xyz is not None
+            and self.mode != "dry-run"
+        ):
             arm_g = str(cmd.args.get("arm") or "")
             ast_g = (robot_state.get("arms") or {}).get(arm_g) or {}
             req_p = cmd.args.get("pitch")
@@ -699,10 +985,23 @@ class RUASession:
                     exec_cmd = RobotCommand("goto", {**cmd.args, "pitch": 60.0}, cmd.raw)
                     pre_pitch_note = " [pre-pitch 90->60]"
 
+        # The original request must pass even if a reach correction would
+        # bring it inside the fence. Check the corrected pose as well.
+        if pre_pitch_note:
+            actual = await self.gate.check(
+                exec_cmd, state=self.backend.state_snapshot(), resolved_xyz=resolved_xyz, mode=self.mode,
+            )
+            self.emit("safety.verdict", {
+                "command": cmd.describe(), "resolved_xyz": resolved_xyz,
+                "correction": pre_pitch_note.strip(), **actual.to_dict(), "mode": self.mode,
+            })
+            if actual.kind == "deny":
+                return {"status": "deny", "summary": f"DENIED ({actual.rule}): {actual.reason}", "abort_turn": True}
+
         step_before = int(self.backend.state_snapshot().get("step") or 0)
         self.emit("exec.start", {"command": cmd.describe(), "verb": cmd.verb, "resolved_xyz": resolved_xyz})
         t_exec = time.perf_counter()
-        outcome = await asyncio.to_thread(self.backend.execute, exec_cmd, resolved_xyz, auto_yaw)
+        outcome = await self._execute_backend(exec_cmd, resolved_xyz, auto_yaw)
         if pre_pitch_note and outcome.summary:
             outcome.summary = f"{outcome.summary}{pre_pitch_note}"
         if (
@@ -731,6 +1030,8 @@ class RUASession:
                 **outcome.to_dict(),
             },
         )
+        if cmd.verb == "to_world" and outcome.ok and outcome.summary:
+            self._last_measured_spot = outcome.summary.splitlines()[0][:72]
         self._recent_exec.append(f"{cmd.describe()} -> {'OK' if outcome.ok else 'FAIL'}: {outcome.summary[:160]}")
         self._recent_exec = self._recent_exec[-12:]
 
@@ -738,7 +1039,7 @@ class RUASession:
         grasp_prob: float | None = None
         post_decider_ms = 0.0
         is_close = cmd.verb == "grip" and (
-            cmd.args.get("opening") == "close"
+            cmd.args.get("opening") in ("close", "light")
             or (isinstance(cmd.args.get("opening"), (int, float)) and float(cmd.args["opening"]) <= 0.25)
         )
         if cmd.mutating and not outcome.interrupted and not outcome.episode_over and self.fast_decider_mode != "off":
@@ -763,8 +1064,9 @@ class RUASession:
 
             if qs:
                 if is_close:
-                    wrist = self.backend.get_frame_resized(f"{cmd.args['arm']}_wrist", self.wrist_edge, quality=68)
-                    head = self.backend.get_frame_resized("head", self.wrist_edge, quality=68)
+                    wcam_c = self.profile.wrist_cam_for(str(cmd.args.get("arm") or ""))
+                    wrist = self.backend.get_frame_resized(wcam_c, self.wrist_edge, quality=68) if wcam_c else None
+                    head = self.backend.get_frame_resized(self.profile.primary_cam, self.wrist_edge, quality=68)
                     post_images = [f for f in (wrist, head) if f is not None] or self._decider_images(cmd.args.get("arm"))
                 else:
                     post_images = self._decider_images(cmd.args.get("arm"))
@@ -793,7 +1095,7 @@ class RUASession:
         arm_post = cmd.args.get("arm")
         snap_post = self.backend.state_snapshot()
         open_air_fist = False
-        if is_close and outcome.holding is False and not outcome.blocked and not outcome.not_executed and arm_post in ("left", "right"):
+        if is_close and outcome.holding is False and not outcome.blocked and not outcome.not_executed and arm_post in self.profile.arms:
             inst_p = str(((snap_post.get("task") or {}).get("instruction")) or self._active_request or "")
             st_p = (snap_post.get("arms") or {}).get(str(arm_post)) or {}
             at_p = st_p.get("at")
@@ -808,8 +1110,17 @@ class RUASession:
                     if not near_obj:
                         open_air_fist = True
         low_sum = (outcome.summary or "").lower()
+        inst_thin = str(((snap_post.get("task") or {}).get("instruction")) or self._active_request or "")
+        thin_bar_ok = (
+            is_close
+            and outcome.holding is False
+            and not outcome.blocked
+            and not outcome.not_executed
+            and "unless it is something thin" in low_sum
+            and bool(re.search(r"\b(drawer|cabinet|door|rack|dishwasher|fridge|oven|faucet|stove|knob|lever|handle|lid|mixer|slide|pull|open|close)\b", inst_thin, re.I))
+        )
         grip_not_closed = ("did not close" in low_sum) or ("not closed" in low_sum) or ("closed fully (empty" in low_sum)
-        grasp_missed = is_close and not open_air_fist and (
+        grasp_missed = is_close and not open_air_fist and not thin_bar_ok and (
             outcome.holding is False
             or outcome.not_executed
             or outcome.blocked
@@ -817,14 +1128,12 @@ class RUASession:
         )
 
         # Update per-arm failure/descent/held-overhang tracking
-        if cmd.verb == "goto" and not cmd.args.get("dry_run") and arm_post in ("left", "right") and resolved_xyz is not None:
+        if cmd.verb == "goto" and not cmd.args.get("dry_run") and arm_post in self.profile.arms and resolved_xyz is not None:
             pre_at = ((robot_state.get("arms") or {}).get(str(arm_post)) or {}).get("at")
             self._last_goto_descent[str(arm_post)] = bool(pre_at is not None and float(resolved_xyz[2]) - float(pre_at[2]) < -0.02)
             st_post = (snap_post.get("arms") or {}).get(str(arm_post)) or {}
             if outcome.dropped or st_post.get("holding") is not True:
-                self._held_hang_m.pop(str(arm_post), None)
-                self._held_above_m.pop(str(arm_post), None)
-                self._held_pitch_deg.pop(str(arm_post), None)
+                self.clear_held(str(arm_post))
             if st_post.get("at") is not None:
                 ca = st_post["at"]
                 cy = float((st_post.get("angles") or [0.0, 0.0, 0.0])[1])
@@ -838,7 +1147,7 @@ class RUASession:
                     _, h_xyz = self._home_fail_streak[str(arm_post)]
                     if math.sqrt(sum((float(ca[i]) - h_xyz[i]) ** 2 for i in range(3))) >= 0.03:
                         self._home_fail_streak.pop(str(arm_post), None)
-        elif cmd.verb == "grip" and arm_post in ("left", "right"):
+        elif cmd.verb == "grip" and arm_post in self.profile.arms:
             self._last_goto_descent[str(arm_post)] = False
             if is_close:
                 st_post = (snap_post.get("arms") or {}).get(str(arm_post)) or {}
@@ -876,14 +1185,33 @@ class RUASession:
                     if angs is not None:
                         self._held_pitch_deg[str(arm_post)] = float(angs[0])
             else:
-                self._held_hang_m.pop(str(arm_post), None)
-                self._held_above_m.pop(str(arm_post), None)
-                self._held_pitch_deg.pop(str(arm_post), None)
+                self.clear_held(str(arm_post))
+        elif cmd.verb == "rim_pick" and arm_post in self.profile.arms:
+            if outcome.holding is True:
+                self._last_failed_close.pop(str(arm_post), None)
+                od = outcome.data or {}
+                self._held_hang_m[str(arm_post)] = float(od.get("hang_m") or 0.04)
+                if od.get("width_m") is not None:
+                    self._held_width_m[str(arm_post)] = float(od["width_m"])
+                self._held_above_m[str(arm_post)] = 0.03
+                st_post = (snap_post.get("arms") or {}).get(str(arm_post)) or {}
+                angs = st_post.get("angles")
+                if angs is not None:
+                    self._held_pitch_deg[str(arm_post)] = float(angs[0])
+                    if len(angs) >= 2:
+                        self._held_grasp_yaw[str(arm_post)] = float(angs[1])
+                c_rp = od.get("center")
+                p_rp = od.get("pinch")
+                if c_rp and p_rp and len(c_rp) >= 2 and len(p_rp) >= 2:
+                    self._held_grasp_offset_xy[str(arm_post)] = (
+                        float(p_rp[0]) - float(c_rp[0]),
+                        float(p_rp[1]) - float(c_rp[1]),
+                    )
         if cmd.verb in ("scan", "measure", "refine") and outcome.ok:
             self._stack_top_z.clear()
         elif cmd.verb == "home":
             h_arm = str(cmd.args.get("arm") or "both")
-            h_targets = ("left", "right") if h_arm == "both" else (h_arm,)
+            h_targets = self.profile.arms if h_arm == "both" else (h_arm,)
             hm_m = _HOME_DIST_MM_RE.search(outcome.summary or "")
             home_far = hm_m is not None and float(hm_m.group(1)) > 100.0
             home_stuck = (not outcome.ok and not outcome.episode_over) and (home_far or "could not lift" in low_sum)
@@ -914,7 +1242,7 @@ class RUASession:
             and not outcome.dropped
             and "short of target" in low_sum
             and resolved_xyz is not None
-            and arm_post in ("left", "right")
+            and arm_post in self.profile.arms
         ):
             at_now = ((snap_post.get("arms") or {}).get(str(arm_post)) or {}).get("at")
             if at_now is not None:
@@ -927,14 +1255,31 @@ class RUASession:
             or replan_prob >= 0.80
             or grasp_missed
         )
-        if should_abort and cmd.args.get("arm") in ("left", "right"):
-            self._want_wrist_cams.add(f"{cmd.args['arm']}_wrist")
+        if should_abort:
+            ab_arm = str(cmd.args.get("arm")) if cmd.args.get("arm") in self.profile.arms else self.profile.default_arm
+            wcam_ab = self.profile.wrist_cam_for(ab_arm)
+            if wcam_ab:
+                self._want_wrist_cams.add(wcam_ab)
+            if (outcome.blocked or outcome.not_executed) and cmd.mutating:
+                st_ab = (snap_post.get("arms") or {}).get(ab_arm) or {}
+                at_ab = st_ab.get("at")
+                if at_ab is not None and len(at_ab) >= 3:
+                    self._stall_points.append((
+                        float(at_ab[0]),
+                        float(at_ab[1]),
+                        float(at_ab[2]),
+                        "BLOCKED" if outcome.blocked else "UNREACHABLE",
+                    ))
+                    if len(self._stall_points) > 10:
+                        self._stall_points = self._stall_points[-10:]
+        elif cmd.mutating and outcome.ok and not outcome.blocked:
+            # Clear stale stall streak once robot makes clean forward progress
+            if self._stall_points:
+                self._stall_points.clear()
         if expected_contact and outcome.summary and "[contact]" not in outcome.summary:
             outcome.summary = f"{outcome.summary} [contact: stopped at surface as intended]"
-        if outcome.dropped and arm_post in ("left", "right"):
-            self._held_hang_m.pop(str(arm_post), None)
-            self._held_above_m.pop(str(arm_post), None)
-            self._held_pitch_deg.pop(str(arm_post), None)
+        if outcome.dropped and arm_post in self.profile.arms:
+            self.clear_held(str(arm_post))
         return {
             "status": "ok" if (outcome.ok or expected_contact) else ("interrupted" if outcome.interrupted else "failed"),
             "summary": outcome.summary,
@@ -948,22 +1293,72 @@ class RUASession:
             "data": outcome.data,
         }
 
-    async def act(self, lines: list[str]) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        for raw in lines:
-            parsed = parse_line(raw)
-            if parsed is None:
-                continue
-            if isinstance(parsed, Rejected):
-                results.append({"line": raw, "status": "syntax_error", "summary": parsed.reason})
-                break
-            res = await self.dispatch_command(parsed)
-            results.append({"line": raw, **res})
-            if res.get("abort_turn") or res.get("interrupted"):
-                break
-        return results
+    def build_diagnostic_hint(self, state: dict[str, Any], turn: int) -> str:
+        """Return a compact, high-signal stagnation or step-budget diagnostic for the planner."""
+        hints: list[str] = []
+        cur_step = int(state.get("step") or 0)
+        step_limit = int(state.get("step_limit") or 0)
 
-    async def decide(self, questions: list[dict[str, Any]], *, text: str = "", cam: str = "head") -> list[dict[str, Any]]:
+        # 1. Zero-progress / dry-run / perceptual spin-loop detection
+        if turn > 1:
+            if cur_step == self._last_turn_step:
+                self._zero_step_turns += 1
+                self._turn_percep_streak += self._turn_percep_count
+            else:
+                self._zero_step_turns = 0
+                self._turn_percep_streak = 0
+        self._last_turn_step = cur_step
+        if self._zero_step_turns >= 2:
+            spot_txt = f" Last measured: {self._last_measured_spot}." if self._last_measured_spot else ""
+            hints.append(
+                f"STAGNATION: {self._zero_step_turns} turns with 0 sim steps ({self._turn_percep_streak} probes/dry-runs).{spot_txt} "
+                "Stop probing or retrying unreachable targets; change approach or pitch and issue a concrete motion."
+            )
+
+        # 2. Repeated spatial stall detection (blocked/unreachable at the same 3D spot >= 2 times)
+        if len(self._stall_points) >= 2:
+            lx, ly, lz, lkind = self._stall_points[-1]
+            near_cnt = sum(
+                1
+                for sx, sy, sz, _ in self._stall_points
+                if math.sqrt((sx - lx) ** 2 + (sy - ly) ** 2 + (sz - lz) ** 2) <= 0.055
+            )
+            if near_cnt >= 2:
+                rec = (
+                    "retract clear (+z or back), change approach pitch/angle, or drive base closer"
+                    if self.profile.has_mobile_base
+                    else "retract clear (+z or back), change approach pitch/angle, or use a different grasp or direction of motion"
+                )
+                hints.append(
+                    f"REPEATED {lkind} ({near_cnt}x) near ({lx:.3f},{ly:.3f},{lz:.3f}) — do NOT retry the same straight move; {rec}."
+                )
+
+        # 3. Step-budget urgency when < 25% remains (and <= 150 steps left)
+        if step_limit > 0:
+            left = max(0, step_limit - cur_step)
+            if left <= min(150, int(0.25 * step_limit)) and cur_step > 0:
+                hints.append(f"BUDGET LOW: only {left}/{step_limit} sim steps left — prioritize direct goal completion.")
+
+        return " | ".join(hints)
+
+    async def act(self, lines: list[str]) -> list[dict[str, Any]]:
+        # A multi-line manual request is one uninterrupted sequence.
+        async with self._command_scope():
+            results: list[dict[str, Any]] = []
+            for raw in lines:
+                parsed = parse_line(raw, profile=self.profile, enable_skills=self.enable_skills)
+                if parsed is None:
+                    continue
+                if isinstance(parsed, Rejected):
+                    results.append({"line": raw, "status": "syntax_error", "summary": parsed.reason})
+                    break
+                res = await self.dispatch_command(parsed)
+                results.append({"line": raw, **res})
+                if res.get("abort_turn") or res.get("interrupted"):
+                    break
+            return results
+
+    async def decide(self, questions: list[dict[str, Any]], *, text: str = "", cam: str | None = None) -> list[dict[str, Any]]:
         qs = [
             Question(
                 name=str(q["name"]),
@@ -974,7 +1369,8 @@ class RUASession:
             )
             for q in questions
         ]
-        f = self.backend.latest_frame(cam) or self.backend.latest_frame("head")
+        primary = self.profile.primary_cam
+        f = self.backend.latest_frame(cam or primary) or self.backend.latest_frame(primary)
         images = [f] if f is not None else []
         answers = await self.decider.decide(qs, text=text, images=images, state=self.backend.state_snapshot())
         out = [
@@ -1036,14 +1432,23 @@ class RUASession:
         """Build a single safe fallback `goto` when HexaShell refuses a pose for reachability."""
         low = (summary or "").lower()
         is_fingertip_table = ("fingertips into the table" in low) or ("clear the table" in low)
-        if "out of" not in low and "reachable instead" not in low and not is_fingertip_table:
+        is_ik_refusal = (
+            "out of" in low
+            or "reachable instead" in low
+            or "gets within" in low
+            or "stretched" in low
+            or "no pose of the arm" in low
+            or is_fingertip_table
+        )
+        if not is_ik_refusal:
             return None
         rx, ry, rz = (float(v) for v in resolved_xyz)
         arm = str(cmd.args["arm"])
         off = cmd.args.get("offset") or (0.0, 0.0, 0.0)
         by = cmd.args.get("by") or (0.0, 0.0, 0.0)
-        is_hover_or_high = (float(off[2]) >= 0.04) or (float(by[2]) >= 0.03) or (rz >= 0.90)
-        base_args = {k: v for k, v in cmd.args.items() if k in ("arm", "pitch", "yaw", "roll", "grip", "gentle", "path", "contact")}
+        tz = float(self.gate.policy.table_z)
+        is_hover_or_high = (float(off[2]) >= 0.04) or (float(by[2]) >= 0.03) or (rz >= tz + 0.135)
+        base_args = {k: v for k, v in cmd.args.items() if k in ("arm", "pitch", "yaw", "roll", "grip", "gentle", "path", "contact", "speed")}
 
         if is_fingertip_table:
             mz = _CLEAR_Z_RE.search(summary) or _REACH_Z_RE.search(summary)
@@ -1063,7 +1468,8 @@ class RUASession:
                 # For upward lifts, avoid accepting a clamped z that barely moves (<4 cm);
                 # for `top=true` hovers, stay at least 2.5 cm above object_top.
                 lift_dz = float(by[2]) if len(by) >= 3 else 0.0
-                min_z_ok = 0.82 if lift_dz <= 0.03 else max(0.82, (rz - lift_dz) + 0.04)
+                min_floor = tz + 0.055
+                min_z_ok = min_floor if lift_dz <= 0.03 else max(min_floor, (rz - lift_dz) + 0.04)
                 if cmd.args.get("top"):
                     base_top = rz - float(off[2])
                     min_z_ok = max(min_z_ok, base_top + 0.025)
@@ -1090,6 +1496,23 @@ class RUASession:
                 fb_xyz = (round(rx, 4), round(ry, 4), round(rz, 4))
                 fb_args = {**base_args, "xyz": fb_xyz, "pitch": p_alt}
                 return RobotCommand("goto", fb_args, self._format_goto_raw(arm, fb_xyz, fb_args)), fb_xyz, f"pitch {cur_p_val:.0f}->{p_alt:.0f}"
+
+        # When holding a vertical object (tube/key/plug) at pitch=90, try yaw rotations at pitch=90
+        # BEFORE tilting to pitch=60 so vertical insertions never tilt 30 deg sideways!
+        if pitch_is_steep and holding and not is_fingertip_table and hasattr(self.backend, "preview_goto"):
+            base_y = cmd.args.get("yaw")
+            cur_y_val = float(base_y) if isinstance(base_y, (int, float)) else 0.0
+            fb_xyz = (round(rx, 4), round(ry, 4), round(rz, 4))
+            for dy in (90.0, -90.0, 45.0, -45.0):
+                y_cand = ((cur_y_val + dy + 180.0) % 360.0) - 180.0
+                cand_args = {**base_args, "xyz": fb_xyz, "pitch": 90.0, "yaw": round(y_cand, 1)}
+                cand_cmd = RobotCommand("goto", cand_args, self._format_goto_raw(arm, fb_xyz, cand_args))
+                try:
+                    ok_prev, _ = self.backend.preview_goto(cand_cmd, fb_xyz, None)
+                except Exception:
+                    ok_prev = False
+                if ok_prev:
+                    return cand_cmd, fb_xyz, f"yaw {cur_y_val:.0f}->{y_cand:.0f} (kept pitch=90)"
 
         # HexaShell prints `pitch 60 at the same point: Move ... NOT executed` when pitch 60 also fails.
         p60_already_failed = "pitch 60 at the same point: move" in low
@@ -1147,11 +1570,14 @@ class RUASession:
         rx, ry, rz = (float(v) for v in resolved_xyz)
         if math.hypot(rx - cx, ry - cy) < 0.14:
             return []
-        other_name = "right" if arm == "left" else "left"
-        other_at = (arms.get(other_name) or {}).get("at")
+        other_name = ("right" if arm == "left" else "left") if self.profile.has_dual_arm else None
+        other_at = (arms.get(other_name) or {}).get("at") if other_name else None
         pol = self.gate.policy
-        wz = max(0.88, min(1.02, min(pol.z_max, max(cz, rz, 0.94))))
-        wp_pitch = 90.0 if (cur_pitch >= 75.0 and wz <= 0.965) else 60.0
+        tz = float(pol.table_z)
+        wz = max(tz + 0.115, min(pol.z_max - 0.05, max(cz, rz, tz + 0.175)))
+        if self.profile.name == "robodojo":
+            wz = min(1.02, wz)
+        wp_pitch = 90.0 if (cur_pitch >= 75.0 and wz <= tz + 0.20) else 60.0
         base_args: dict[str, Any] = {
             "arm": arm,
             "pitch": wp_pitch,
@@ -1162,8 +1588,14 @@ class RUASession:
             base_args["grip"] = cmd.args["grip"]
         cands: list[tuple[RobotCommand, tuple[float, float, float], str]] = []
         for frac in (0.38, 0.55, 0.68):
-            wx = round(max(pol.x_bounds[0] + 0.03, min(pol.x_bounds[1] - 0.03, cx + (rx - cx) * frac)), 3)
-            wy = round(max(pol.y_bounds[0] + 0.03, min(pol.y_bounds[1] - 0.03, cy + (ry - cy) * frac)), 3)
+            raw_wx = cx + (rx - cx) * frac
+            raw_wy = cy + (ry - cy) * frac
+            if pol.x_bounds is not None:
+                raw_wx = max(pol.x_bounds[0] + 0.03, min(pol.x_bounds[1] - 0.03, raw_wx))
+            if pol.y_bounds is not None:
+                raw_wy = max(pol.y_bounds[0] + 0.03, min(pol.y_bounds[1] - 0.03, raw_wy))
+            wx = round(raw_wx, 3)
+            wy = round(raw_wy, 3)
             if other_at is not None:
                 od = math.sqrt((wx - float(other_at[0])) ** 2 + (wy - float(other_at[1])) ** 2 + (wz - float(other_at[2])) ** 2)
                 if od < 0.15:
@@ -1181,6 +1613,8 @@ class RUASession:
         state: dict[str, Any],
     ) -> tuple[RobotCommand, tuple[float, float, float], str] | None:
         """Build a guarded `path=swing` fallback when deviation and tabletop clearance are bounded."""
+        if not self.profile.supports_path_mode:
+            return None
         arm = str(cmd.args["arm"])
         ast = (state.get("arms") or {}).get(arm) or {}
         at = ast.get("at")
@@ -1192,11 +1626,16 @@ class RUASession:
         mb = _SWING_BELOW_RE.search(summary or "")
         dev_cm = float(md.group(1)) if md else None
         below_cm = float(mb.group(1)) if mb else 0.0
+        tz = float(self.gate.policy.table_z)
         if holding:
-            if low_z < 0.88 or (dev_cm is not None and dev_cm > 15.0) or below_cm > 2.0 or (low_z - below_cm / 100.0) < 0.84:
+            min_low = tz + float(self.profile.swing_fallback_holding_min_z_above_table)
+            min_dip = tz + float(self.profile.swing_fallback_min_z_above_table)
+            if low_z < min_low or (dev_cm is not None and dev_cm > 15.0) or below_cm > 2.0 or (low_z - below_cm / 100.0) < min_dip:
                 return None
         else:
-            if low_z < 0.84 or (dev_cm is not None and dev_cm > 22.0) or below_cm > 3.0 or (low_z - below_cm / 100.0) < 0.80:
+            min_low = tz + float(self.profile.swing_fallback_min_z_above_table)
+            min_dip = tz + max(0.025, float(self.profile.swing_fallback_min_z_above_table) - 0.04)
+            if low_z < min_low or (dev_cm is not None and dev_cm > 22.0) or below_cm > 3.0 or (low_z - below_cm / 100.0) < min_dip:
                 return None
         base_args = {k: v for k, v in cmd.args.items() if k in ("arm", "pitch", "yaw", "roll", "grip", "gentle")}
         if holding:
@@ -1237,20 +1676,20 @@ class RUASession:
         state = self.backend.state_snapshot()
         if self._is_path_refusal(cmd, outcome.summary):
             for wp_cmd, wp_xyz, wp_note in self._build_waypoint_candidates(cmd, resolved_xyz, state):
-                ok_prev, _ = await asyncio.to_thread(self.backend.preview_goto, wp_cmd, wp_xyz, None)
+                ok_prev, _ = await self.backend_call(self.backend.preview_goto, wp_cmd, wp_xyz, None)
                 if not ok_prev:
                     continue
                 if not await self._gate_fallback_cmd(wp_cmd, wp_xyz, wp_note, target_label):
                     break
                 self.emit("exec.ik_fallback", {"original": cmd.describe(), "fallback": wp_cmd.describe(), "note": wp_note})
-                leg1 = await asyncio.to_thread(self.backend.execute, wp_cmd, wp_xyz, None)
+                leg1 = await self._execute_backend(wp_cmd, wp_xyz, None)
                 if leg1.interrupted or leg1.episode_over or not leg1.ok:
                     leg1.summary = f"{leg1.summary} [IK fallback: {wp_note} stopped]"
                     return leg1
                 if not await self._gate_fallback_cmd(cmd, resolved_xyz, f"{wp_note}->dst", target_label):
                     leg1.summary = f"{leg1.summary} [IK fallback: {wp_note} reached; leg2 denied]"
                     return leg1
-                leg2 = await asyncio.to_thread(self.backend.execute, cmd, resolved_xyz, auto_yaw)
+                leg2 = await self._execute_backend(cmd, resolved_xyz, auto_yaw)
                 if leg2.ok or leg2.interrupted or leg2.episode_over:
                     leg2.summary = f"{leg2.summary} [IK fallback: {wp_note}->dst]"
                     return leg2
@@ -1258,7 +1697,7 @@ class RUASession:
                     sw2 = self._build_swing_fallback(cmd, resolved_xyz, leg2.summary, self.backend.state_snapshot())
                     if sw2 is not None and await self._gate_fallback_cmd(sw2[0], sw2[1], f"{wp_note}->{sw2[2]}", target_label):
                         self.emit("exec.ik_fallback", {"original": cmd.describe(), "fallback": sw2[0].describe(), "note": f"{wp_note}->{sw2[2]}"})
-                        leg2_sw = await asyncio.to_thread(self.backend.execute, sw2[0], sw2[1], auto_yaw)
+                        leg2_sw = await self._execute_backend(sw2[0], sw2[1], auto_yaw)
                         leg2_sw.summary = f"{leg2_sw.summary} [IK fallback: {wp_note}->{sw2[2]}]"
                         return leg2_sw
                 leg2.summary = f"{leg2.summary} [IK fallback: {wp_note} reached; leg2 failed]"
@@ -1267,7 +1706,7 @@ class RUASession:
             sw = self._build_swing_fallback(cmd, resolved_xyz, outcome.summary, state)
             if sw is not None and await self._gate_fallback_cmd(sw[0], sw[1], sw[2], target_label):
                 self.emit("exec.ik_fallback", {"original": cmd.describe(), "fallback": sw[0].describe(), "note": sw[2]})
-                fb_out = await asyncio.to_thread(self.backend.execute, sw[0], sw[1], auto_yaw)
+                fb_out = await self._execute_backend(sw[0], sw[1], auto_yaw)
                 fb_out.summary = f"{fb_out.summary} [IK fallback: {sw[2]}]"
                 return fb_out
             return outcome
@@ -1278,26 +1717,28 @@ class RUASession:
             fb_cmd, fb_xyz, fb_note = fb
             if await self._gate_fallback_cmd(fb_cmd, fb_xyz, fb_note, target_label):
                 self.emit("exec.ik_fallback", {"original": cmd.describe(), "fallback": fb_cmd.describe(), "note": fb_note})
-                fb_outcome = await asyncio.to_thread(self.backend.execute, fb_cmd, fb_xyz, auto_yaw)
+                fb_outcome = await self._execute_backend(fb_cmd, fb_xyz, auto_yaw)
                 fb_outcome.summary = f"{fb_outcome.summary} [IK fallback: {fb_note}]"
                 return fb_outcome
         return outcome
 
     def _decider_images(self, arm: str | None = None) -> list[Any]:
         """Compact single-frame image for fast local Valen scoring (avoids 3x640 latency spikes)."""
-        f = self.backend.get_frame_resized("head", self.wrist_edge, quality=68)
-        if f is None and arm in ("left", "right"):
-            f = self.backend.get_frame_resized(f"{arm}_wrist", self.wrist_edge, quality=68)
+        f = self.backend.get_frame_resized(self.profile.primary_cam, self.wrist_edge, quality=68)
+        if f is None:
+            wcam = self.profile.wrist_cam_for(arm)
+            if wcam:
+                f = self.backend.get_frame_resized(wcam, self.wrist_edge, quality=68)
         return [f] if f is not None else []
 
     def _planner_images(self) -> list[Any]:
         if not self.minimal_images:
             frames = []
-            for name in ("overlay", "head", "left_wrist", "right_wrist"):
+            for name in ("overlay", *self.profile.cameras):
                 f = self.backend.latest_frame(name)
                 if f is not None:
                     frames.append(f)
-            return frames[:3]
+            return frames[:4]
 
         snap = self.backend.state_snapshot()
         cur_step = snap.get("step")
@@ -1305,32 +1746,45 @@ class RUASession:
         ov_is_som = bool(snap.get("overlay_is_som"))
         frames: list[Any] = []
         included_cams: set[str] = set()
-        # Only replace raw `head` with a fresh Set-of-Mark `head` overlay from the current step.
-        # Non-SoM `look`/`find`/`measure` overlays (e.g. `left_wrist grid`) never drop `head`.
+        primary = self.profile.primary_cam
+        # Replace primary overview cam with fresh Set-of-Mark overlay from the current step when available.
         if ov_is_som and ov_step is not None and ov_step == cur_step:
             ov = self.backend.get_frame_resized("overlay", self.head_edge, quality=85)
             if ov is not None:
                 frames.append(ov)
-                included_cams.add("head")
-        if not frames:
-            hf = self.backend.get_frame_resized("head", self.head_edge, quality=85)
+                included_cams.add(primary)
+        for ocam in self.profile.overview_cams:
+            if ocam in included_cams:
+                continue
+            hf = self.backend.get_frame_resized(ocam, self.head_edge, quality=85)
             if hf is not None:
                 frames.append(hf)
-                included_cams.add("head")
+                included_cams.add(ocam)
 
         wrists: list[str] = []
-        for cam in ("left_wrist", "right_wrist"):
+        all_wrists = self.profile.all_wrist_cams()
+        for cam in all_wrists:
             if cam in self._want_wrist_cams:
                 wrists.append(cam)
         self._want_wrist_cams.clear()
-        if not wrists:
+        if not wrists and all_wrists:
             arms = snap.get("arms") or {}
-            held_arms = [a for a in ("left", "right") if (arms.get(a) or {}).get("holding") is True]
+            held_arms = [a for a in self.profile.arms if (arms.get(a) or {}).get("holding") is True]
             if held_arms:
-                wrists.append(f"{held_arms[0]}_wrist")
-            elif self._last_active_arm in ("left", "right") and (cur_step or 0) > 0:
-                wrists.append(f"{self._last_active_arm}_wrist")
+                w = self.profile.wrist_cam_for(held_arms[0])
+                if w:
+                    wrists.append(w)
+            elif self._last_active_arm in self.profile.arms and (cur_step or 0) > 0:
+                w = self.profile.wrist_cam_for(self._last_active_arm)
+                if w:
+                    wrists.append(w)
+            elif self.profile.is_single_arm and (cur_step or 0) > 0:
+                w = self.profile.wrist_cam_for(self.profile.default_arm)
+                if w:
+                    wrists.append(w)
         for wcam in wrists[:2]:
+            if wcam in included_cams:
+                continue
             wf = self.backend.get_frame_resized(wcam, self.wrist_edge, quality=85)
             if wf is not None:
                 frames.append(wf)
@@ -1339,7 +1793,6 @@ class RUASession:
         # Append all explicit per-turn attachments (crops, grids, masks, wait strips) without overwrite or re-encode.
         for _kind, af in self.backend.drain_attachments(cur_step):
             lbl = (af.label or "").strip().lower()
-            # Skip un-annotated duplicate `look: <cam>` when that exact camera is already included.
             if any(lbl == f"look: {c}" for c in included_cams):
                 continue
             frames.append(af)
@@ -1359,15 +1812,17 @@ class RUASession:
         clean = text.strip()
         if not clean:
             raise ValueError("task text is empty")
-        if self._active_task is not None and not self._active_task.done():
-            raise RuntimeError("a task is already running; call /api/stop first")
-
+        self._require_idle()
         if self.kill_switch.stopped:
-            self.kill_switch.reset()
+            await self.resume()
         if mode is not None:
             await self.set_mode(mode)
         if provider is not None or decider is not None:
             await self.update_config(provider=provider, decider=decider)
+            # Closing the previous decider can yield to manual requests or stop.
+            self._require_idle()
+            if self.kill_switch.stopped:
+                raise RuntimeError("task start interrupted by stop")
 
         self._task_seq += 1
         task_id = self._task_seq
@@ -1380,11 +1835,15 @@ class RUASession:
         self._last_active_arm = None
         self._last_failed_close.clear()
         self._last_goto_descent.clear()
-        self._held_hang_m.clear()
-        self._held_above_m.clear()
-        self._held_pitch_deg.clear()
+        self.clear_all_held()
+        self._last_aligned_xyz.clear()
+        self._fixture_cache.clear()
         self._stack_top_z.clear()
         self._home_fail_streak.clear()
+        self._stall_points.clear()
+        self._zero_step_turns = 0
+        self._last_turn_step = -1
+        self._turn_percep_streak = 0
         self._start_arm_poses = {}
         try:
             for _a, _st in (self.backend.state_snapshot().get("arms") or {}).items():
@@ -1393,7 +1852,7 @@ class RUASession:
                     self._start_arm_poses[str(_a)] = (float(_at[0]), float(_at[1]), float(_at[2]))
         except Exception:
             pass
-        self._start_head_frame = self.backend.latest_frame("head")
+        self._start_head_frame = self.backend.latest_frame(self.profile.primary_cam)
         turns_limit = self.max_turns if max_turns is None else int(max_turns)
         secs_limit = self.max_seconds if max_seconds is None else float(max_seconds)
         env_pck = env_str("PROMPT_CACHE_KEY").strip()
@@ -1425,7 +1884,10 @@ class RUASession:
         )
 
         async def _runner() -> RunResult:
+            self._runner_started = True
             try:
+                if self.kill_switch.stopped:
+                    raise asyncio.CancelledError
                 if (
                     self.auto_perception
                     and not isinstance(prov, DemoRobotProvider)
@@ -1440,7 +1902,7 @@ class RUASession:
                         if det0:
                             queries = extract_target_queries(det0.split("\n")[0])
                     if queries:
-                        boot_res = await asyncio.to_thread(self.backend.scan_scene, queries, probe_subparts=True)
+                        boot_res = await self.backend_call(self.backend.scan_scene, queries, probe_subparts=True)
                         self.emit(
                             "perception.bootstrap",
                             {
@@ -1458,7 +1920,7 @@ class RUASession:
                             for tid in list(boot_res["refine_ids"])[:2]:
                                 if self.kill_switch.stopped or not self.backend.connected:
                                     break
-                                r_out = await self.dispatch_command(RobotCommand("refine", {"target": f"T{tid}"}, f"refine @T{tid}"))
+                                r_out = await self._planner_command(RobotCommand("refine", {"target": f"T{tid}"}, f"refine @T{tid}"))
                                 if r_out.get("interrupted") or r_out.get("episode_over"):
                                     return RunResult(
                                         "stopped" if r_out.get("interrupted") else "done",
@@ -1467,7 +1929,7 @@ class RUASession:
                                     )
                                 refined_any = True
                             if refined_any and not self.kill_switch.stopped:
-                                await asyncio.to_thread(self.backend.render_current_som)
+                                await self.backend_call(self.backend.render_current_som)
                                 self.emit("perception.som_refreshed", {"step": int(self.backend.state_snapshot().get("step") or 0)})
                             self.backend.clear_attachments()
 
@@ -1486,8 +1948,10 @@ class RUASession:
                     get_images=self._planner_images,
                     get_notes=lambda: list(self._notes),
                     is_stopped=lambda: self.kill_switch.stopped,
-                    dispatch_command=self.dispatch_command,
+                    dispatch_command=self._planner_command,
                     on_event=self.emit,
+                    profile=self.profile,
+                    diagnostic_fn=self.build_diagnostic_hint,
                 )
             except asyncio.CancelledError:
                 res = RunResult("stopped", self.kill_switch.reason or "cancelled", 0)
@@ -1504,6 +1968,7 @@ class RUASession:
             self.emit("task.end", self._last_run)
             return res
 
+        self._runner_started = False
         self._active_task = asyncio.create_task(_runner())
         return {
             "task_id": task_id,
@@ -1521,6 +1986,8 @@ class RUASession:
 
     async def finish_episode(self) -> dict[str, Any]:
         await self.stop("episode finished by user")
-        await asyncio.to_thread(self.backend.finish)
+        await self.wait_stopped()
+        async with self._command_scope():
+            await self.backend_call(self.backend.finish)
         self.emit("episode.finish_requested", {})
         return {"ok": True}

@@ -1,4 +1,4 @@
-"""CLI entrypoint for headless RUA-Flow: doctor, serve, viewer."""
+"""CLI entrypoint for headless RUA-Flow: doctor, serve, run, viewer."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if FREEFALL_SRC.is_dir():
         print(f"Freefall src:   {FREEFALL_SRC} (OK)")
     else:
-        ff_spec = importlib.util.find_spec("freefall")
+        ff_spec = importlib.util.find_spec("rua_flow._vendor.freefall")
         if ff_spec is not None and ff_spec.origin:
             print(f"Freefall pkg:   {ff_spec.origin} (OK)")
         else:
@@ -51,10 +51,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     mods = [
         "hexashell",
-        "freefall.providers",
-        "freefall.decide",
-        "freefall.capture.gate",
-        "freefall.safety.killswitch",
+        "rua_flow._vendor.freefall.providers",
+        "rua_flow._vendor.freefall.decide",
+        "rua_flow._vendor.freefall.capture.gate",
+        "rua_flow._vendor.freefall.safety.killswitch",
         "httpx",
         "websockets",
         "PIL",
@@ -98,7 +98,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 2
 
     ks = RobotKillSwitch()
-    backend = MockRobotBackend(ks, step_delay_s=args.step_delay)
+    backend = MockRobotBackend(ks, step_delay_s=args.step_delay, profile=args.profile)
     session = RUASession(
         backend,
         ks,
@@ -119,7 +119,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
     server.start_background()
-    print(f"[RUA-Flow] Headless mock API listening on {server.url}", flush=True)
+    print(f"[RUA-Flow] Headless mock API listening on {server.url} (profile={backend.profile.name})", flush=True)
     print(
         f"[RUA-Flow] mode={args.mode} provider={args.provider} decider={args.decider} "
         f"max_turns={session.max_turns} max_seconds={int(session.max_seconds)}",
@@ -132,6 +132,43 @@ def cmd_serve(args: argparse.Namespace) -> int:
         server.stop()
         session.close()
     return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if args.dataset == "robodojo":
+        from .backends.robodojo import run_episode
+
+        return run_episode(args)
+
+    from .backends.runner import run_bench_episode
+
+    summary = run_bench_episode(
+        bench=args.dataset,
+        task=args.task,
+        seed=args.seed,
+        sim_python=args.python or "",
+        env_file=args.env_file,
+        egl_device=args.gpu,
+        split=args.split,
+        sim_socket=args.sim_socket,
+        max_root=args.max_root,
+        max_manifest=args.max_manifest,
+        max_arm=args.max_arm,
+        depth=not args.no_depth,
+        motion=args.motion if args.motion is not None else "v2",
+        sam3_url=args.sam3_url if args.sam3_url is not None else env_str("SAM3_URL", "http://127.0.0.1:18400"),
+        provider=args.provider if args.provider is not None else env_str("PROVIDER", "demo"),
+        decider=args.decider if args.decider is not None else env_str("DECIDER", "robot-local"),
+        base_url=args.base_url if args.base_url is not None else env_opt("BASE_URL"),
+        reasoning_effort=args.reasoning_effort,
+        mode=args.mode if args.mode is not None else env_str("MODE", "live"),
+        max_turns=args.max_turns if args.max_turns is not None else 40,
+        max_seconds=args.max_seconds if args.max_seconds is not None else 600.0,
+        out_dir=args.out_dir,
+        tag=args.tag,
+        label=args.label,
+    )
+    return 0 if summary.get("status") != "error" else 1
 
 
 def cmd_viewer(args: argparse.Namespace) -> int:
@@ -151,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("serve", help="Run standalone mock headless HTTP API")
     s.add_argument("--mock", action="store_true", help="Use offline mock tabletop robot")
+    s.add_argument("--profile", default=env_str("PROFILE", "robodojo"), help="Embodiment profile (robodojo, robotwin, libero, robocasa, ...)")
     s.add_argument("--host", default=env_str("HOST", "127.0.0.1"))
     s.add_argument("--port", type=int, default=int(env_str("PORT", "18765")))
     s.add_argument("--mode", choices=("live", "dry-run"), default=env_str("MODE", "live"))
@@ -163,11 +201,56 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--step-delay", type=float, default=0.12)
     s.set_defaults(func=cmd_serve)
 
+    datasets = ("robodojo", "robocasa", "libero", "liberopro2", "liberomax", "robotwin")
+    run = sub.add_parser("run", help="Run one task in a simulator")
+    run.add_argument("--dataset", required=True, type=str.lower, choices=datasets, help="Evaluation suite")
+    run.add_argument("--task", required=True, help="Benchmark task name (or case_id for liberomax)")
+    run.add_argument("--seed", type=int, default=0)
+    run.add_argument("--python", help="Simulator Python executable (RoboDojo: <conda-env>/bin/python)")
+    run.add_argument("--env-file", help="Trusted shell config for the simulator or the RoboDojo launcher")
+    run.add_argument("--gpu", help="GPU index for EGL rendering or RoboDojo simulation and policy")
+    run.add_argument("--split", default=None, help="RoboCasa split (pretrain50 or pretrain)")
+    run.add_argument("--sim-socket", default=None, help="Warm HexaShell simulator daemon unix socket")
+    run.add_argument("--max-root", default=None, help="LIBERO-MAX repo root (default: $HEXASHELL_LIBEROMAX_ROOT)")
+    run.add_argument("--max-manifest", default=None, help="Optional LIBERO-MAX manifest json path")
+    run.add_argument("--max-arm", default="control", choices=("control", "intervention"), help="LIBERO-MAX arm (default: control)")
+    run.add_argument("--no-depth", action="store_true", help="Disable depth rendering (for RGB-only RoboTwin/LIBERO-Pro 2.0)")
+    run.add_argument("--motion", help="Motion speed profile (default: v2)")
+    run.add_argument("--sam3-url")
+    run.add_argument("--provider")
+    run.add_argument("--decider")
+    run.add_argument("--base-url")
+    run.add_argument("--reasoning-effort")
+    run.add_argument("--mode", choices=("live", "dry-run"))
+    run.add_argument("--max-turns", type=int, help="Planner turn limit (default: 40, RoboDojo: 100)")
+    run.add_argument("--max-seconds", type=float, help="Planner time limit (default: 600, RoboDojo: 5400)")
+    run.add_argument("--out-dir", default=None, help="Output directory for summary, events, and traces")
+    run.add_argument("--tag", default=None, help="Artifact filename prefix inside --out-dir")
+    run.add_argument("--label", default=None, help="Summary label")
+    dojo = run.add_argument_group("RoboDojo")
+    dojo.add_argument("--port", type=int, help="Control server port (0 selects a free port)")
+    dojo.add_argument("--boot-timeout", type=float, help="Seconds to wait for the simulator (default: 300)")
+    dojo.add_argument("--policy-env", help="Policy Conda environment name or path (default: $POLICY_ENV or hexashell)")
+    run.set_defaults(func=cmd_run)
+
     v = sub.add_parser("viewer", help="Launch zero-dependency trajectory replay & compare server")
     v.add_argument("viewer_args", nargs=argparse.REMAINDER, help="Flags forwarded to rua_flow.viewer.server")
     v.set_defaults(func=cmd_viewer)
 
     args = p.parse_args(argv)
+    if args.cmd == "run":
+        if args.dataset == "robodojo":
+            if (args.sim_socket or args.split or args.max_root or args.max_manifest
+                    or args.max_arm != "control" or args.no_depth):
+                run.error("simulator socket, split, LIBERO-MAX and depth flags do not apply to RoboDojo")
+            from .backends.robodojo import LaunchError
+
+            try:
+                return cmd_run(args)
+            except LaunchError as exc:
+                run.error(str(exc))
+        elif args.port is not None or args.boot_timeout is not None or args.policy_env is not None:
+            run.error("--port, --boot-timeout and --policy-env require --dataset robodojo")
     return int(args.func(args))
 
 

@@ -23,133 +23,19 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 
 import httpx
-from freefall.config import Config, _is_loopback, load_config, split_spec
-from freefall.providers import Provider, StreamTiming, get_provider
-from freefall.providers._http import client as ff_http_client
-from freefall.providers.base import ProviderError
-from .redact import redact_text as redact
-
-from .env import env_bool, env_opt, env_str
-from freefall.types import Frame, Message, ToolSpec
 
 from . import __version__
-
-from .commands import Rejected, RobotCommand, RobotLineParser
+from ._vendor.freefall.config import Config, _is_loopback, load_config, split_spec
+from ._vendor.freefall.providers import Provider, StreamTiming, get_provider
+from ._vendor.freefall.providers._http import client as ff_http_client
+from ._vendor.freefall.providers.base import ProviderError
+from ._vendor.freefall.types import Frame, Message, ToolSpec
+from .commands import Rejected, RobotCommand, RobotLineParser, is_motion_verb
+from .env import env_bool, env_opt, env_str
 from .perception import format_scene_compact
+from .profiles import EmbodimentProfile, ROBODOJO_PROFILE, get_profile
+from .redact import redact_text as redact
 from .trace import get_trace_dir, save_frames, write_json
-
-# Legacy prompt kept for `RUA_FLOW_COMPACT_KV=0` A/B baseline comparisons and DemoRobotProvider.
-SYSTEM_PROMPT = """You are RUA-Flow, an interactive dual-arm tabletop robot assistant (ARX X5, left/right arms, table_z=0.765m).
-You see the latest camera frames and robot telemetry. Emit ONE short command per line; lines execute in order while you stream.
-Never output markdown prose when acting. Use these exact commands:
-
-Perception (no steps):
-  look [head|left_wrist|right_wrist|all] [grid] [masks]
-  find <cam> "<object>"
-  measure "<object>"          # or measure @M1 -> creates @T<id> with 3D center, top, size, grip_yaw
-
-Motion (uses steps; gated by physical safety):
-  goto <arm> @T<id> [top=true] [dx=0] [dy=0] [dz=0.10] [grip=open|close] [gentle=true] [contact=true] [pitch=90] [yaw=auto]
-  goto <arm> <x> <y> <z> [grip=...] [gentle=true] [pitch=90] [yaw=0]
-  goto <arm> by <dx> <dy> <dz> [gentle=true]
-  grip <arm> open|close|0..1
-  home [left|right|both]
-  wait <steps>
-
-Communication / lifecycle:
-  say "<brief status>"
-  note "<memory note>"
-  ask "<question for the user>"
-  done "<summary>"
-
-Rules:
-- There is NO depth camera: `measure` triangulates 3D positions from multiple views. If `measure` warns `1 view: height guessed`, hover a wrist camera at its suggested `(x, y, z)` with `pitch=60 yaw=0` and re-run `measure @T<id>` for 1-2 mm accuracy (especially for round/tall objects or precise placement).
-- `find` matches by appearance, not position words ("leftmost", "second"). Choose among returned masks by centroid and call `measure @M<id>`, or `find head at=x,y`.
-- Always `measure` an object before grasping it so you get its 3D `@T<id>`, `top`, `size`, and `grip_yaw`.
-- Prefer `left` arm for objects with x < 0 and `right` arm for x >= 0.
-- Use `pitch=90` for top-down grasps, `pitch=60` for wrist-camera inspection, and `yaw=auto` to align across the narrow side.
-- Approach from 8-12 cm above first (e.g. `top=true dz=0.10 pitch=90 yaw=auto grip=open`), then descend to `dz=0` (or object center `top=false dz=0.0` for grasps) with `pitch=90 gentle=true`. Do NOT use `contact=true` on a pickup descent (only for pushes/presses/insertions).
-- If `goto` returns `NotExecuted` with `reachable instead: ...`, adapt your pitch/height/arm or pass `path=swing` (only when clear of obstacles) / add a waypoint.
-- After `grip close`, check `holding` and width. If `closed empty` or `holding=False`, adjust position/pitch and retry; carry held items with `gentle=true`.
-- Keep targets inside the table fence (x in [-0.75, 0.75], y in [-0.65, 0.55], z >= 0.75).
-- Stop emitting after `measure` or `find` or `grip close` when you need the returned feedback before the next step.
-- Watch `step/step_limit`. Call `home both` if the task asks to reset arms. Call `done` ONLY when the full task (including lifting/placing/resetting) is genuinely achieved.
-"""
-
-# Sparse-activation prompt template: constant per (allow_ask, model_terminated) for KV prefix cache reuse.
-_SPARSE_SYSTEM_TEMPLATE = """You are RUA-Flow, a sparse high-level dual-arm tabletop robot planner (ARX X5, left/right, table_z=0.765m).
-Emit ONE raw command per line. NO markdown, NO prose, NO comments, NO redundant `say`.
-
-{skills_header}  goto <arm> @T<id> [top=true|false] [dx=0] [dy=0] [dz=0] [grip=open|close|0..1] [gentle=true] [contact=true] [pitch=90] [yaw=auto] [roll=0] [path=auto|line|swing] [dry_run=true]
-  goto <arm> <x> <y> <z> [grip=...] [gentle=true] [contact=true] [pitch=90] [yaw=0] [roll=0] [path=auto|line|swing] [dry_run=true]
-  goto <arm> by <dx> <dy> <dz> [grip=...] [gentle=true] [contact=true] [pitch=...] [yaw=...] [roll=...] [dry_run=true]
-  grip <arm> open|close|0..1
-  home [left|right|both]
-  refine @T<id>               # hover wrist cam + re-measure @T<id> to ~2mm (skip if already accurate or tagged rough(check-masks))
-  scan "<q1>" ["<q2>" ...]    # batch find+measure all matching objects + update SoM overlay
-  find <cam> "<obj>"|at=x,y|box=x0,y0,x1,y1|points=x1,y1,... [labels=1,0]
-  measure "<obj>"|@M1|@last|@T1  # single-object 3D measure (@last = newest mask from find)
-  look <head|left_wrist|right_wrist|all> [grid] [masks|masks=@T1,@T2] [tile] [crop=x0,y0,x1,y1] [zoom=3] [marks="x,y:lbl;wx,wy,wz:lbl"]
-  to_world <cam> <x,y> [z=0.765] [pair=cam2,x2,y2]   # 3D point on surface/plane or triangulated across two cameras
-  to_pixel <x> <y> <z> [cam]                        # project 3D world point into camera pixel
-  wait <steps> [sample=1..6]                        # auto-attaches a 3-frame head strip when steps>=40
-  note "<concise fact>"                             # persist visual facts across turns (old images are dropped!)
-{ask_line}  done "<short summary>"
-
-Sparse Macro Execution (CRITICAL):
-- Lines execute sequentially as you stream. Do NOT stop after `grip close` or `goto` just to check the result!
-- The fast local runtime aborts remaining queued lines of your turn and re-invokes you with fresh images if ANY `goto` fails/is blocked/drops an object, if `grip close` closes empty (`holding=false`), or if safety denies a command. (`goto ... dry_run=true` is read-only and never aborts.)
-- Minimize planner turns: emit 1 complete sub-goal per turn (typically 1-3 skill lines or 6-14 raw commands; cap 24 cmds/turn). Do NOT spend >2 consecutive turns on `look`/`crop`/`to_world` without moving.
-- You can put `refine @T<id>` right before `goto <arm> @T<id> ...` in the SAME turn: `goto` resolves `@T<id>` dynamically AFTER `refine` updates its 3D pose.
-
-Perception, Cameras & Memory:
-- MEMORY (CRITICAL): only the latest turn's images are kept in context. Whenever you see a NEW card/digit, covered block position, color order, or demo sequence you will need later, immediately emit ONE concise `note "<fact>"` (do not repeat unchanged notes).
-- Every turn ALREADY includes `head` (or `head(SoM)` with `@T<id>` tags) plus the active/holding wrist camera (listed under `Imgs:`). Do NOT waste turns calling bare `look head` or repeating `look head grid` when you can already see the scene!
-- To read an exact pixel or tiny printed digit/card/number/slot/button, ALWAYS use `look head crop=x0,y0,x1,y1 zoom=3` once before acting — labels stay in full-picture pixel coordinates and are ~2x sharper than a full-frame `grid`. Then pass that pixel directly to `to_world` or `find <cam> at=x,y` + `measure @last` (do NOT spam 5-point `to_world` cross grids across multiple turns).
-- `Scene` format: `@T1 name(color) c=(x,y,z) top=z sz=LxWxHcm yaw=deg v=N±Emm arm=L|R [flags]`. Do NOT re-run `find`/`measure` on already-measured `@T<id>` unless it moved, dropped, or is marked stale.
-- Call `refine @T<id>` before grasping when tagged `[h?]`/`[rough]` (or `v=1` with error >=12mm, or before precision placement on round/hollow/tall objects). If tagged `[rough(check-masks)]` or told already accurate, do NOT call `refine` again — use `look all masks=@T<id> tile=true` to check whether the two views matched different objects.
-- If tagged `[wide>...]`, it exceeds the 8.9cm max gripper gap: grasp a narrower `part:@T<id>` or call `scan "<part>"` (e.g. handle/earcup/rim).
-- Use `to_world <cam> <x,y> z=<height>` (e.g. `z=0.765` for bare table, `table_z + thickness` for thin flat targets) and `to_pixel` / `look head marks="x,y,z:dst"` to verify tight targets before committing.
-- For moving scenes (conveyor, another arm demonstrating a sequence), call `wait <steps>` (with `sample=4..6` for long waits) to get a multi-frame strip in one turn, then record the sequence with `note`.
-
-ARX X5 Physics & Manipulation:
-- World: +x right, +y away, +z up. Fence: x in [-0.75,0.75], y in [-0.65,0.55], z >= 0.75; max single move 0.65m. Gripper gap: `g=1.0 -> 8.9cm`, `0.6 -> 4.6cm`, `0.5 -> 3.5cm`, touches at `~0.18`.
-- Arm choice: `left` for x < -0.02, `right` for x >= -0.02. Choose the arm for the FULL pick-and-place — if unsure, check the place pose with `goto <arm> ... dry_run=true` (0 steps) before picking. A tilted `pitch=30..60` (or level `pitch=0`) reaches farther than `pitch=90`; a handover costs 70-110 steps vs 20-35 direct.
-- Top-down grasp: hover `dz=0.06..0.08` above `top` with `pitch=90 yaw=auto grip=open`, descend `1.5-2cm` below `top` (never lower than `1.5cm` above the supporting surface, i.e. `z >= 0.780` on table), `gentle=true`, `grip close`, then lift high enough to clear all obstacles plus overhang. Never use `contact=true` on pickups.
-- Thin/flat objects (cloth, paper, cards, coins, tiles): `grip close` may report `closed fully (empty)` even when pinched — inspect the attached wrist camera image (or lift a few cm to check) before retrying. Carry `gentle=true` and release `~1cm` above the surface so flat pieces do not flip.
-- Tall/standing objects (`H > 10cm`, bottles, tools): grasp near upper body/neck (`top=true dz=-0.04`) or from the side (`pitch=0..30`, approaching `~10cm` along pointing direction at 1/2-2/3 height).
-- Long objects: grasp across the narrow side (`yaw=auto`) near the balance point / heavy end.
-- Hollow objects (cups, bowls): when wider than 8.9cm, grasp the wall/rim (`1.5-2cm` below rim, one finger inside, one outside).
-- Narrow openings (cups, holes, slots, holders): insert end-first (tilt so the long axis points down — e.g. `pitch=0` after flat top-down grasp — before lowering) and lower `2-4cm` inside before opening.
-- Orientation: a held object rotates by `release_yaw - grasp_yaw`; re-tilting a held object by >=20 deg can shift it in the fingers (grasp at the needed tilt when possible).
-- Pouring: ALWAYS pick the bottle/cup upright from the side/mid-body with **`pitch=20`** (NOT top-down at `pitch=90`!), then use `pour <arm> @T<target> wait=55` (or tilt `roll` in stages `105` -> `142` + `wait 45`, then `roll=0` before moving away).
-- Pushing, pressing, sliding: close gripper during approach (`grip=close`), use `contact=true` (or use `press`/`push`). For buttons/keys, go straight down `~1cm` below top surface then straight back up `>= 3cm`. For flat objects that must stay on the table, a held-slide (grip low, move level) moves and rotates them cleanly.
-- Carrying & release: NEVER pass `grip=open` on a `goto` while holding; move first, then `grip <arm> open`. Always carry with `gentle=true`. Release `~1cm` above target surface, then lift straight up. Do NOT call `home` between `pick` and `place`.
-- Stacking: leave the base object untouched; when hovering over a partial stack, add the already-stacked height (`dz=0.07 + stack_height`) and aim at the release XY.
-- Lifting to height ("by X cm"): aim at least `X + 0.05m` higher (e.g. `by 0 0 0.15` for 10cm); if clamped short while holding, shift slightly toward that arm's side and lift again.
-- Cross-table handover: use `handoff <from_arm>` (or place onto shared center `(-0.04, -0.20, z)` and immediately retract `<from_arm>` away to `x=-0.30/+0.30` before sending `<to_arm>`).
-- {termination_line}
-
-{example_block}"""
-
-_SKILLS_HEADER = """Commands (prefer closed-loop Skills when they fit — they run locally with auto-retry and save turns; use raw `goto`/`grip` for custom maneuvers):
-  pick <arm> @T<id>|"<obj>"|<x> <y> <z> [yaw=auto|deg] [pitch=90] [dz=...] [lift=0.12] [refine=auto]
-  place <arm> @T<id>|<x> <y> <z> [top=true] [dx=0] [dy=0] [dz=...] [yaw=deg] [pitch=deg] [retract=0.10] [clear=true]  # raw z = SUPPORT SURFACE height (e.g. 0.765 for bare table/mat), NOT object top
-  handoff <from_arm> [x y]            # relay onto center (-0.04,-0.20) and retract <from_arm> clear
-  press <arm> @T<id>|<x> <y> <z> [depth=0.014] [times=1]
-  push <arm> @T<id>|<x> <y> <z> to <x2> <y2> [z=0.785]
-  pour <arm> @T<id>|<x> <y> <z> [wait=55] [side=auto|left|right]
-"""
-_EXAMPLE_SKILLS = """Example output (1-2 skill lines replace 8-12 raw commands; start directly on line 1 with a verb):
-pick right @T2
-place right @T1
-"""
-_EXAMPLE_RAW = """Example output (exact format, start directly on line 1 with a verb):
-goto right @T2 top=true dz=0.07 grip=open pitch=90
-goto right @T2 top=false dz=0 gentle=true pitch=90
-grip right close
-goto right by 0 0 0.10 gentle=true
-"""
 
 _TERM_MODEL = (
     'Call `done "<short>"` ONLY when the full task (including lifting/placing/resetting arms if required) is achieved. '
@@ -162,20 +48,156 @@ _TERM_ENV = (
 )
 
 
-def build_sparse_system_prompt(*, allow_ask: bool = False, model_terminated: bool = True, enable_skills: bool = True) -> str:
-    ask_line = '  ask "<question>"\n' if allow_ask else ""
+def _command_catalog(
+    profile: EmbodimentProfile, *, allow_ask: bool, enable_skills: bool,
+) -> tuple[dict[str, list[str]], set[str]]:
+    """One ordered verb/usage list for the system prompt and every per-turn reminder."""
+    from .skills import DEFAULT_SKILL_REGISTRY
+
+    arm_tok = "" if profile.is_single_arm else "<arm> "
+    cams_spec = "|".join([*profile.cameras, "all"])
+    grip_spec = "open|close|light|0..1" if profile.supports_light_grip else "open|close|0..1"
+    goto_opts = [
+        f"[grip={grip_spec}]",
+        "[gentle=true]",
+    ]
+    if profile.supports_contact_flag:
+        goto_opts.append("[contact=true]")
+    goto_opts.extend(["[pitch=90]", "[yaw=auto]", "[roll=0]"])
+    if profile.supports_path_mode:
+        goto_opts.append("[path=auto|line|swing]")
+    else:
+        goto_opts.append(f"[speed={profile.min_speed_mps:g}..0.25]")
+    goto_opts.append("[dry_run=true]")
+    opts_str = " ".join(goto_opts)
+
+    specs = DEFAULT_SKILL_REGISTRY.supported_specs(profile) if enable_skills else ()
+    commands = {spec.verb: [spec.format_usage(profile)] for spec in specs}
+    skills = set(commands)
+    primitives: list[str] = []
+    if profile.has_mobile_base:
+        primitives.append("drive [forward=<m>] [left=<m>] [turn=<deg>] | drive to=x,y|@T<id> [heading=<deg>] | drive about=x,y|@T<id> turn=<deg> [dry_run=true]")
+    if profile.supports_arc:
+        primitives.append(f"arc {arm_tok}<hinge_x hinge_y hinge_z> angle=<deg> [axis=0,0,1] [grip={grip_spec}] [speed=0.10] [dry_run=true]")
+    if profile.supports_push_arc:
+        primitives.append(f"push_arc {arm_tok}<hinge_x hinge_y hinge_z> angle=<deg> [axis=0,0,1] [push=dx,dy,dz] [press=0.03] [tilt=25] [dry_run=true]")
+    if profile.supports_rim_pick:
+        primitives.append(f'rim_pick {arm_tok}<@T<id>|"<obj>"|x y z> [pitch=45] [inset=0.012] [under=0.015] [lift=0.10] [outer=true] [dry_run=true]')
+
+    primitives.extend([
+        f"goto {arm_tok}@T<id> [top=true|false] [dx=0] [dy=0] [dz=0] {opts_str}",
+        f"goto {arm_tok}<x> <y> <z> {opts_str}",
+        f"goto {arm_tok}by <dx> <dy> <dz> {opts_str}",
+        f"grip {arm_tok}{grip_spec}",
+        "home" if profile.is_single_arm else f"home [{'|'.join(profile.arms)}|both]",
+        "refine @T<id>               # hover wrist cam + re-measure @T<id> to ~2mm (skip if already accurate or tagged rough(check-masks))",
+        'scan "<q1>" ["<q2>" ...]    # batch find+measure matching objects + update SoM overlay',
+        'find <cam> "<obj>"|at=x,y|box=x0,y0,x1,y1|points=x1,y1,... [labels=1,0]',
+        'measure "<obj>"|@M1|@last|@T1',
+        f'look <{cams_spec}> [grid] [masks|masks=@T1,@T2] [tile] [crop=x0,y0,x1,y1] [zoom=3] [marks="x,y:lbl;wx,wy,wz:lbl"]',
+        "to_world <cam> <x,y> [z=...] [pair=cam2,x2,y2]",
+        "to_pixel <x> <y> <z> [cam]",
+        "wait <steps> [sample=1..6]",
+        'note "<concise fact>"',
+    ])
+    if allow_ask:
+        primitives.append('ask "<question>"')
+    primitives.append('done "<short summary>"')
+
+    for usage in primitives:
+        commands.setdefault(usage.split()[0], []).append(usage)
+    return commands, skills
+
+
+def _build_profile_sparse_prompt(
+    profile: EmbodimentProfile,
+    *,
+    allow_ask: bool,
+    model_terminated: bool,
+    enable_skills: bool,
+) -> str:
+    commands, skills = _command_catalog(profile, allow_ask=allow_ask, enable_skills=enable_skills)
+    cmd_lines = ["Commands:"]
+    if skills:
+        cmd_lines.extend((
+            "Prefer a closed-loop skill when it fits the task. Use raw commands for custom maneuvers.",
+            "Pass either `@T<id>` or `x y z` as the target. Never combine them with `|`.",
+        ))
+    cmd_lines.extend(f"  {usage}" for forms in commands.values() for usage in forms)
+    overviews = ", ".join(f"`{c}`" for c in profile.overview_cams)
+    wrists = ", ".join(f"`{c}`" for c in profile.all_wrist_cams()) or "none"
     term_line = _TERM_MODEL if model_terminated else _TERM_ENV
-    skills_header = _SKILLS_HEADER if enable_skills else "Commands:\n"
-    example_block = _EXAMPLE_SKILLS if enable_skills else _EXAMPLE_RAW
-    return _SPARSE_SYSTEM_TEMPLATE.format(
-        skills_header=skills_header,
-        ask_line=ask_line,
-        termination_line=term_line,
-        example_block=example_block,
+    hints = list(profile.physics_hints)
+    hints.extend(hint for name, hint in profile.skill_hints.items() if name in skills)
+    if "press" in skills:
+        hints.append("Use `press` with dir=forward or dir=down for buttons and switches.")
+    if "pull" in skills and "pull" not in profile.skill_hints:
+        hints.append("Use `pull` for sliding drawers and trays.")
+    if "pour" in skills:
+        hints.append("For pouring, grasp the container upright from the side (pitch=20), then call `pour`.")
+    hints_block = "".join(f"- {hint}\n" for hint in hints)
+
+    arm = "" if profile.is_single_arm else f"{profile.default_arm} "
+    example = ["Example output (start directly on line 1 with a verb):"]
+    if {"pick", "place"} <= skills:
+        if profile.has_mobile_base:
+            example.append("drive forward=0.35")
+        example.extend([f"pick {arm}@T2", f"place {arm}@T1"])
+    else:
+        example.extend([
+            f"goto {arm}@T2 top=true dz=0.07 grip=open pitch=90",
+            f"goto {arm}@T2 top=false dz=0 gentle=true pitch=90",
+            f"grip {arm}close",
+            f"goto {arm}by 0 0 {profile.pick_lift_m:.2f} gentle=true",
+        ])
+    ex_block = "\n".join(example) + "\n"
+    table = f"table_z={profile.table_z:.3f}m" if profile.table_z is not None else "measure surface heights per object"
+    reach = "`goto`/`pick`" if "pick" in skills else "`goto`"
+    macro = "1-4 skill/primitive lines or 6-14 raw commands" if skills else "6-14 raw commands"
+
+    return (
+        f"You are RUA-Flow, a sparse high-level robot manipulation planner ({profile.world_frame_hint or profile.display_name}, {table}).\n"
+        "Emit ONE raw command per line. NO markdown, NO prose, NO comments, NO redundant `say`.\n\n"
+        + "\n".join(cmd_lines)
+        + "\n\nSparse Macro Execution (CRITICAL):\n"
+        f"- Lines execute sequentially as you stream. Do NOT stop after `grip {arm}close` or `goto` just to check the result!\n"
+        f"- The local runtime aborts remaining queued lines of your turn and re-invokes you with fresh images if ANY mutating command fails/is blocked/drops an object, if `grip {arm}close` closes empty (`holding=false`), or if safety denies a command. (`dry_run=true` is read-only and never aborts.)\n"
+        f"- Minimize planner turns: emit 1 complete sub-goal per turn (typically {macro}; cap 24 cmds/turn). Do NOT spend >2 consecutive turns on `look`/`crop`/`to_world` without moving.\n"
+        f"- You can put `refine @T<id>` right before {reach} on `@T<id>` in the SAME turn: targets resolve dynamically AFTER `refine` updates the 3D pose.\n\n"
+        "Perception, Cameras & Memory:\n"
+        "- MEMORY (CRITICAL): only the latest turn's images are kept in context. Record any crucial visual facts you will need later using `note \"<fact>\"`.\n"
+        f"- Every turn ALREADY includes overview camera(s) ({overviews}, with SoM `@T<id>` tags on `{profile.primary_cam}` after `scan`) plus active/holding wrist camera ({wrists}). Do NOT waste turns calling bare `look` when you can already see the scene.\n"
+        f"- To inspect a tiny label/digit/slot/button, use `look {profile.primary_cam} crop=x0,y0,x1,y1 zoom=3` once, then pass the pixel to `to_world` or `find <cam> at=x,y` + `measure @last`.\n"
+        "- `Scene` format: `@T1 name(color) c=(x,y,z) top=z sz=LxWxHcm yaw=deg v=N±Emm [flags]`. Do NOT re-run `find`/`measure` on already-measured `@T<id>` unless it moved, dropped, or is marked stale.\n"
+        "- Call `refine @T<id>` before grasping when tagged `[h?]`/`[rough]` (or `v=1` with error >=12mm). If tagged `[rough(check-masks)]`, use `look all masks=@T<id> tile=true` instead of repeating `refine`.\n"
+        f"- Max gripper opening is {profile.max_grip_width_m * 100:.1f}cm. If an object is tagged `[wide>...]`"
+        + (", use `rim_pick @T<id>` for bowls/plates/pans or grasp a narrower handle/part." if profile.supports_rim_pick else ", grasp a narrower handle/rim/part or call `scan \"<part>\"`.")
+        + "\n\nEmbodiment & Manipulation:\n"
+        + hints_block
+        + ("- Mobile base navigation: if `drive` is blocked by a counter, back up (`drive forward=-0.35`) before turning or strafing. For navigation-only tasks (`Navigate to ...`), scan/look to spot the target fixture, drive until facing it within ~0.8m, visually verify, then `done`.\n" if profile.has_mobile_base else "")
+        + "- Carrying & release: NEVER pass `grip=open` on a `goto` while holding; move first, then open gripper. Release ~1cm above target surface, then lift clear" + (" (>=28cm away or `home` before `done`).\n" if profile.has_mobile_base else " straight up.\n")
+        + f"- {term_line}\n\n"
+        + ex_block
     )
 
 
-SPARSE_SYSTEM_PROMPT = build_sparse_system_prompt(allow_ask=False, model_terminated=True, enable_skills=True)
+def build_sparse_system_prompt(
+    *,
+    allow_ask: bool = False,
+    model_terminated: bool = True,
+    enable_skills: bool = True,
+    profile: EmbodimentProfile | None = None,
+) -> str:
+    return _build_profile_sparse_prompt(
+        profile or ROBODOJO_PROFILE,
+        allow_ask=allow_ask,
+        model_terminated=model_terminated,
+        enable_skills=enable_skills,
+    )
+
+
+SPARSE_SYSTEM_PROMPT = build_sparse_system_prompt()
+SYSTEM_PROMPT = SPARSE_SYSTEM_PROMPT  # Backward-compatible default for external imports.
 
 
 def default_max_turns() -> int:
@@ -213,8 +235,8 @@ def default_max_reasoning_chars() -> int:
 
 
 def default_max_reasoning_seconds() -> float:
-    """Soft wall-time cap (seconds) while streaming reasoning before first content token (0 = unlimited)."""
-    raw = env_str("MAX_REASONING_SECONDS", "18.0").strip()
+    """Safety wall-time cap (seconds) while streaming reasoning after first reasoning token (0 = unlimited)."""
+    raw = env_str("MAX_REASONING_SECONDS", "60.0").strip()
     return max(0.0, float(raw))
 
 
@@ -249,7 +271,7 @@ class PlannerConfig:
     allow_ask: bool = field(default_factory=lambda: env_bool("ALLOW_ASK", False))
     model_terminated: bool = field(default_factory=lambda: env_bool("MODEL_TERMINATED", True))
     enable_skills: bool = field(default_factory=lambda: env_bool("ENABLE_SKILLS", True))
-    kv_max_turns: int = field(default_factory=lambda: int(env_str("KV_MAX_TURNS", "120")))
+    kv_max_turns: int = field(default_factory=lambda: int(env_str("KV_MAX_TURNS", "32")))
 
 
 _proxy_clients: dict[tuple[str, str], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
@@ -363,6 +385,9 @@ class DemoRobotProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        profile: EmbodimentProfile = ROBODOJO_PROFILE,
+        state: dict[str, Any] | None = None,
+        history: Sequence[str] = (),
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
         self.last_usage = {}
@@ -377,12 +402,30 @@ class DemoRobotProvider:
         target = _extract_target(req, inst)
         low_req = req.lower()
 
-        if "home" in low_req and "pick" not in low_req and "grab" not in low_req:
-            lines = ['say "Returning both arms home."', "home both", 'done "Returned home."']
+        cam = profile.primary_cam
+        arm = "" if profile.is_single_arm else f" {profile.default_arm}"
+        home = "home" if profile.is_single_arm else "home both"
+        wants_tray = "tray" in low_req and target != "tray"
+        # Use the measured scene, not an arbitrary @T in a request or an old result.
+        things = (state or {}).get("things") or []
+
+        def measured(label: str) -> dict[str, Any] | None:
+            for thing in things:
+                if thing.get("center") is None or thing.get("stale"):
+                    continue
+                if label.lower() in str(thing.get("label", "")).lower():
+                    return thing
+            return None
+
+        if any(re.match(r"home(?: \S+)? -> \[ok\]", result) for result in history):
+            # A request to recheck completion must not repeat the grasp or the release.
+            lines = ['done "Demo sequence finished."']
+        elif "home" in low_req and "pick" not in low_req and "grab" not in low_req:
+            lines = ['say "Returning home."', home, 'done "Returned home."']
         elif "deny" in low_req or "below table" in low_req or "crash" in low_req:
             lines = [
                 'say "Testing physical safety floor (expect DENY)."',
-                "goto left 0.0 0.0 0.50",
+                f"goto{arm} 0.0 0.0 {profile.min_z - 0.05:.3f}",
                 'done "Safety floor check completed."',
             ]
         elif "look" in low_req and "pick" not in low_req and "grab" not in low_req and "find" not in low_req:
@@ -390,42 +433,34 @@ class DemoRobotProvider:
         elif turn == 1:
             lines = [
                 f'say "Looking for {target}..."',
-                "look head grid",
-                f'find head "{target}"',
+                f"look {cam} grid",
+                f'find {cam} "{target}"',
                 f'measure "{target}"',
             ]
+            if wants_tray:
+                lines.append('measure "tray"')
         elif turn >= 3 and "DENIED" in user_text:
             lines = ['say "Previous step was blocked by safety; stopping safely."', 'done "Stopped after safety feedback."']
         else:
-            tid_m = re.search(r"@T(\d+)\s+([^\n]+)", user_text)
-            if tid_m:
-                tid = f"@T{tid_m.group(1)}"
+            obj = measured(target)
+            tray = measured("tray") if wants_tray else None
+            if obj is not None and (not wants_tray or tray is not None):
+                tid = f"@T{obj['id']}"
+                if profile.has_dual_arm:
+                    x = float(obj["center"][0])
+                    arm = " " + min(profile.arms, key=lambda a: abs(profile.clear_x.get(a, 0.0) - x))
                 lines = [
                     f'say "Approaching {tid} ({target})..."',
-                    f"goto left {tid} top=true dz=0.12 pitch=90 yaw=auto grip=open",
-                    f"goto left {tid} dz=0.01 pitch=90 yaw=auto gentle=true",
-                    "grip left close",
-                    "goto left by 0.0 0.0 0.14 pitch=90 gentle=true",
+                    f"goto{arm} {tid} top=true dz=0.12 pitch=90 yaw=auto grip=open",
+                    f"goto{arm} {tid} dz=0.01 pitch=90 yaw=auto gentle=true",
+                    f"grip{arm} close",
+                    f"goto{arm} by 0 0 {profile.pick_lift_m:.2f} pitch=90 gentle=true",
                 ]
-                if "tray" in low_req:
-                    lines.extend(
-                        [
-                            'measure "tray"',
-                            "goto left @T4 top=true dz=0.06 gentle=true",
-                            "grip left open",
-                        ]
-                    )
-                else:
-                    lines.append("grip left open")
-                lines.extend(["home left", f'done "Completed demo pick sequence for {target}."'])
+                if tray is not None:
+                    lines.append(f"goto{arm} @T{tray['id']} top=true dz=0.06 gentle=true")
+                lines.extend([f"grip{arm} open", f"home{arm}", f'done "Completed demo pick sequence for {target}."'])
             else:
-                lines = [
-                    f'say "Could not locate {target!r}; running safe workspace nudge."',
-                    "goto left by 0.0 0.0 0.04 gentle=true",
-                    "wait 2",
-                    "home left",
-                    f'done "Demo finished (no {target!r} detected; ran safe nudge)."',
-                ]
+                raise ProviderError("Demo target or destination could not be measured")
 
         for line in lines:
             self.timing.mark_token()
@@ -511,6 +546,8 @@ def _wrap_provider(
         "openai-compatible",
         "openrouter",
         "vllm",
+        "ollama",
+        "lmstudio",
         "deepseek",
         "openai",
     ):
@@ -537,6 +574,7 @@ def _wrap_provider(
             r_chars = 0
             r_t0: float | None = None
             saw_content = False
+            saw_done = False
             try:
                 async with c.stream("POST", url, headers=headers_fn(), json=body, timeout=_PLANNER_TIMEOUT) as resp:
                     provider.timing.mark_headers()  # type: ignore[attr-defined]
@@ -551,12 +589,13 @@ def _wrap_provider(
                         data_s = line[5:].strip()
                         if not data_s or data_s == "[DONE]":
                             if data_s == "[DONE]":
+                                saw_done = True
                                 break
                             continue
                         try:
                             ev = json.loads(data_s)
-                        except json.JSONDecodeError:
-                            continue
+                        except json.JSONDecodeError as exc:
+                            raise ProviderError("transport error: malformed planner stream event") from exc
                         if "error" in ev:
                             err = ev["error"]
                             msg = err.get("message", "") if isinstance(err, dict) else str(err)
@@ -604,6 +643,10 @@ def _wrap_provider(
                                 usage_out["cached_tokens"] = int(cached)
                             if rtok is not None:
                                 usage_out["reasoning_tokens"] = int(rtok)
+                    if saw_done:
+                        usage_out.setdefault("finish_reason", "stop")
+                    elif not usage_out.get("finish_reason"):
+                        raise ProviderError("transport error: planner stream ended without a finish marker")
             except (_ReasoningCapHit, ProviderError):
                 raise
             except httpx.HTTPError as exc:
@@ -668,8 +711,14 @@ def build_context(
     state: dict[str, Any],
     history: list[str],
     notes: list[str],
+    profile: EmbodimentProfile | None = None,
+    enable_skills: bool = True,
+    allow_ask: bool = False,
+    model_terminated: bool = True,
+    diagnostic_hint: str = "",
 ) -> list[Message]:
-    """Legacy 2-message context builder (used by DemoRobotProvider and `COMPACT_KV=0`)."""
+    """Full two-message context with the same capabilities as the compact planner."""
+    profile = profile or get_profile(state.get("profile"))
     arms = state.get("arms") or {}
     arm_lines = []
     for arm, st in arms.items():
@@ -696,6 +745,10 @@ def build_context(
         f"Backend: {state.get('backend')} (connected={state.get('connected')}, step={state.get('step')}/{state.get('step_limit')})",
         f"Task instruction: {task.get('instruction') or '(none)'}",
     ]
+    if state.get("base") is not None:
+        body.append(f"Base: {state['base']} heading={state.get('heading')}")
+    if diagnostic_hint:
+        body.append(f"Alert: {diagnostic_hint}")
     if task.get("detailed_instruction"):
         body.append(f"Official task details:\n{str(task['detailed_instruction'])[:2000]}")
     body.extend([
@@ -712,7 +765,9 @@ def build_context(
         body.append("Recent command results:")
         body.extend(f"  {h}" for h in history[-24:])
     return [
-        Message(role="system", content=SYSTEM_PROMPT),
+        Message(role="system", content=build_sparse_system_prompt(
+            profile=profile, enable_skills=enable_skills, allow_ask=allow_ask, model_terminated=model_terminated,
+        )),
         Message(role="user", content="\n".join(body)),
     ]
 
@@ -788,11 +843,21 @@ def build_compact_delta(
     include_scene: bool,
     new_notes: Sequence[str],
     image_labels: Sequence[str],
+    profile: EmbodimentProfile | None = None,
+    diagnostic_hint: str = "",
+    enable_skills: bool = True,
+    allow_ask: bool = False,
 ) -> str:
     """Compact per-turn user delta text placed BEFORE images so dropping images preserves KV cache."""
     arms = state.get("arms") or {}
     arm_str = " ".join(_format_arm_compact(a, arms[a]) for a in sorted(arms))
-    lines = [f"T{turn} s={state.get('step')}/{state.get('step_limit')} {arm_str}".strip()]
+    base_str = ""
+    if state.get("base") is not None:
+        bx, by = state["base"][:2]
+        hdg = state.get("heading")
+        hdg_s = f" hdg={float(hdg):.0f}°" if hdg is not None else ""
+        base_str = f" base=({float(bx):.3f},{float(by):.3f}){hdg_s}"
+    lines = [f"T{turn} s={state.get('step')}/{state.get('step_limit')} {arm_str}{base_str}".strip()]
     if prev_results:
         lines.append("Prev:")
         for r in prev_results:
@@ -804,9 +869,14 @@ def build_compact_delta(
         lines.append(scene_text)
     if new_notes:
         lines.append("Notes: " + " | ".join(new_notes))
+    if diagnostic_hint:
+        lines.append("Alert: " + diagnostic_hint)
     if image_labels:
         lines.append("Imgs: " + ", ".join(image_labels))
-    lines.append("Output ONLY raw command lines starting with a verb (pick/place/handoff/press/push/pour/goto/grip/home/scan/refine/look/find/measure/to_world/to_pixel/wait/note/done). NO prose, NO markdown.")
+    profile = profile or get_profile(state.get("profile"))
+    commands, _ = _command_catalog(profile, allow_ask=allow_ask, enable_skills=enable_skills)
+    verb_list = "/".join(commands)
+    lines.append(f"Output ONLY raw command lines starting with a verb ({verb_list}). NO prose, NO markdown.")
     return "\n".join(lines)
 
 
@@ -830,6 +900,8 @@ async def run_planner_loop(
     is_stopped: Callable[[], bool],
     dispatch_command: Callable[[RobotCommand], Awaitable[dict[str, Any]]],
     on_event: Callable[[str, dict[str, Any]], None],
+    profile: EmbodimentProfile | None = None,
+    diagnostic_fn: Callable[[dict[str, Any], int], str] | None = None,
 ) -> RunResult:
     """Freefall-style streaming planner: parse complete lines while streaming and execute in order."""
     history: list[str] = []
@@ -853,16 +925,18 @@ async def run_planner_loop(
             )
 
     init_state = get_state()
+    profile = profile or get_profile(init_state.get("profile"))
     static_prefix: list[Message] = []
     if use_kv:
         sys_prompt = build_sparse_system_prompt(
             allow_ask=bool(cfg.allow_ask),
             model_terminated=bool(cfg.model_terminated),
             enable_skills=bool(cfg.enable_skills),
+            profile=profile,
         )
+        task_msg = build_static_task_message(request=request, mode=mode, state=init_state)
         static_prefix = [
-            Message(role="system", content=sys_prompt),
-            build_static_task_message(request=request, mode=mode, state=init_state),
+            Message(role="system", content=f"{sys_prompt}\n\n{task_msg.content}"),
         ]
     # Append-only completed turn pairs: list of (user_delta_text, assistant_cmds_text)
     kv_turns: list[tuple[str, str]] = []
@@ -893,12 +967,17 @@ async def run_planner_loop(
         images = list(get_images())
         notes = list(get_notes())
         delta_text = ""
+        diag_hint = diagnostic_fn(state, turn) if diagnostic_fn is not None else ""
         if use_kv:
             # Batch-evict oldest slice only if history exceeds kv_max_turns so KV prefix stays warm.
             max_kv = max(24, int(cfg.kv_max_turns))
             if len(kv_turns) > max_kv:
-                kv_turns = kv_turns[max(8, max_kv // 6):]
-            scene_text = format_scene_compact(state.get("things") or [])
+                kv_turns = kv_turns[max(8, max_kv // 4):]
+            scene_text = format_scene_compact(
+                state.get("things") or [],
+                profile=profile,
+                base_pose=state.get("base"),
+            )
             include_scene = (turn == 1) or (scene_text != last_scene_text) or ((turn - last_scene_turn) >= 6)
             if include_scene:
                 last_scene_text = scene_text
@@ -915,6 +994,10 @@ async def run_planner_loop(
                 include_scene=include_scene,
                 new_notes=new_notes,
                 image_labels=img_labels,
+                profile=profile,
+                diagnostic_hint=diag_hint,
+                enable_skills=cfg.enable_skills,
+                allow_ask=cfg.allow_ask,
             )
             messages = list(static_prefix)
             for u_txt, a_txt in kv_turns:
@@ -929,6 +1012,11 @@ async def run_planner_loop(
                 state=state,
                 history=history,
                 notes=notes,
+                profile=profile,
+                enable_skills=cfg.enable_skills,
+                allow_ask=cfg.allow_ask,
+                model_terminated=cfg.model_terminated,
+                diagnostic_hint=diag_hint,
             )
 
         images_bytes = sum(len(f.jpeg) for f in images)
@@ -944,7 +1032,7 @@ async def run_planner_loop(
             },
         )
 
-        parser = RobotLineParser()
+        parser = RobotLineParser(profile=profile, strict=True, enable_skills=cfg.enable_skills)
         queue: asyncio.Queue[RobotCommand | None] = asyncio.Queue()
         abort_turn = asyncio.Event()
         terminal_result: dict[str, str] = {}
@@ -1024,6 +1112,7 @@ async def run_planner_loop(
                         terminal_result["summary"] = cmd.args.get("text") or "Waiting for user input."
                         abort_turn.set()
                         continue
+                    abort_turn.set()
                     syntax_errors += 1
                     msg = (
                         "ask is disabled in headless autonomous mode (no user can reply). "
@@ -1038,11 +1127,12 @@ async def run_planner_loop(
                 turn_had_action = True
                 res = await dispatch_command(cmd)
                 desc = cmd.describe()
-                entry = f"{desc} -> [{res['status']}] {res['summary']}"
+                kv_desc = desc if len(desc) <= 320 else f"{desc[:320]}... ({len(desc)} chars)"
+                entry = f"{kv_desc} -> [{res['status']}] {res['summary']}"
                 history.append(entry)
                 executed.append(entry)
-                turn_executed_lines.append(desc)
-                turn_compact_results.append(compact_result_line(desc, res))
+                turn_executed_lines.append(kv_desc)
+                turn_compact_results.append(compact_result_line(kv_desc, res))
                 if res.get("interrupted") or is_stopped():
                     terminal_result["status"] = "stopped"
                     terminal_result["summary"] = res["summary"]
@@ -1054,7 +1144,6 @@ async def run_planner_loop(
                 elif res.get("abort_turn"):
                     abort_turn.set()
 
-        consumer_task = asyncio.create_task(consumer())
         _override_effort = getattr(provider, "_next_turn_effort_override", "")
         if _override_effort:
             setattr(provider, "_next_turn_effort_override", "")
@@ -1077,8 +1166,23 @@ async def run_planner_loop(
             if disable_cap and getattr(provider, "_rua_wrapped", False):
                 setattr(provider, "max_reasoning_chars", 0)
                 setattr(provider, "max_reasoning_seconds", 0.0)
+            def _record_rejected(item: Rejected) -> None:
+                nonlocal syntax_errors
+                # The remaining commands may depend on the rejected action.
+                abort_turn.set()
+                syntax_errors += 1
+                raw_clip = item.raw if len(item.raw) <= 240 else f"{item.raw[:240]}... ({len(item.raw)} chars)"
+                rejected_items.append({"raw": raw_clip, "reason": item.reason})
+                on_event("planner.rejected", {"raw": raw_clip, "reason": item.reason})
+                msg = f"SYNTAX ERROR: {raw_clip!r} ({item.reason})"
+                history.append(msg)
+                turn_compact_results.append(msg)
+
             try:
-                async for chunk in provider.stream(req_msgs, images=images, max_tokens=cfg.max_tokens):
+                demo_args = {}
+                if isinstance(provider, DemoRobotProvider):
+                    demo_args = {"profile": profile, "state": state, "history": history}
+                async for chunk in provider.stream(req_msgs, images=images, max_tokens=cfg.max_tokens, **demo_args):
                     if ttft_ms is None and chunk:
                         ttft_ms = (loop.time() - turn_t0) * 1000.0
                     if chunk and trace_rec is not None:
@@ -1088,11 +1192,7 @@ async def run_planner_loop(
                     on_event("planner.delta", {"turn": turn, "text": chunk})
                     for item in parser.feed(chunk):
                         if isinstance(item, Rejected):
-                            syntax_errors += 1
-                            rejected_items.append({"raw": item.raw, "reason": item.reason})
-                            on_event("planner.rejected", {"raw": item.raw, "reason": item.reason})
-                            history.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
-                            turn_compact_results.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
+                            _record_rejected(item)
                         elif not abort_turn.is_set():
                             if cfg.max_cmds_per_turn > 0 and cmd_count >= cfg.max_cmds_per_turn:
                                 hit_cmd_cap = True
@@ -1106,16 +1206,23 @@ async def run_planner_loop(
                         else:
                             dropped_cmds += 1
                             dropped_lines.append(item.describe())
-                    if hit_cmd_cap:
+                    if hit_cmd_cap or abort_turn.is_set():
                         break
                 if not hit_cmd_cap and not abort_turn.is_set() and not is_stopped():
+                    finish = (getattr(provider, "last_usage", None) or {}).get("finish_reason")
+                    # Providers without a finish marker must delimit commands with newlines.
+                    if finish not in ("stop", "end_turn", "stop_sequence", "completed") and (finish or parser.buffer.strip()):
+                        # An incomplete number can still parse as a valid (different) target.
+                        # Preserve the existing inline retry for an empty length-limited reply.
+                        if cmd_count or finish != "length":
+                            abort_turn.set()
+                        if parser.buffer.strip():
+                            dropped_cmds += 1
+                            dropped_lines.append(parser.buffer.strip()[:240])
+                        return
                     for item in parser.flush():
                         if isinstance(item, Rejected):
-                            syntax_errors += 1
-                            rejected_items.append({"raw": item.raw, "reason": item.reason})
-                            on_event("planner.rejected", {"raw": item.raw, "reason": item.reason})
-                            history.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
-                            turn_compact_results.append(f"SYNTAX ERROR: {item.raw!r} ({item.reason})")
+                            _record_rejected(item)
                         elif not abort_turn.is_set():
                             if cfg.max_cmds_per_turn > 0 and cmd_count >= cfg.max_cmds_per_turn:
                                 hit_cmd_cap = True
@@ -1141,7 +1248,8 @@ async def run_planner_loop(
                 return [*messages[:-1], Message(role="user", content=f"{messages[-1].content}\n\n{nudge_txt}")]
             return [*messages, Message(role="user", content=nudge_txt)]
 
-        try:
+        async def produce() -> None:
+            nonlocal parser, reasoning_capped, cap_chars, syntax_errors
             try:
                 await _drain_stream(messages, effort_override=(_override_effort or None))
             except _ReasoningCapHit as cap_exc:
@@ -1154,7 +1262,7 @@ async def run_planner_loop(
                         f"[Reasoning budget reached (~{max(1, cap_chars // 4)} tokens). Draft tail:\n{tail}\n]\n"
                         "Stop thinking and emit ONLY the concrete raw command lines now."
                     )
-                    parser = RobotLineParser()
+                    parser = RobotLineParser(profile=profile, strict=True, enable_skills=cfg.enable_skills)
                     raw_chunks.clear()
                     await _drain_stream(_with_tail_nudge(nudge), effort_override="none", disable_cap=True)
             pre_usage = dict(getattr(provider, "last_usage", None) or {})
@@ -1175,19 +1283,38 @@ async def run_planner_loop(
                     + "Output ONLY the concrete raw command lines now."
                 )
                 on_event("planner.retry", {"turn": turn, "reason": "length_none_inline", "attempt": 1})
-                parser = RobotLineParser()
+                parser = RobotLineParser(profile=profile, strict=True, enable_skills=cfg.enable_skills)
                 raw_chunks.clear()
                 syntax_errors = 0
                 await _drain_stream(_with_tail_nudge(nudge), effort_override="none", disable_cap=True)
-            stream_ms = (loop.time() - turn_t0) * 1000.0
-        except Exception as exc:
-            await queue.put(None)
+
+        # The turn owns its consumer, including while the model is still streaming.
+        # A stream failure invalidates queued work before the consumer can run again.
+        stream_error: Exception | None = None
+        consumer_task = asyncio.create_task(consumer())
+        try:
+            try:
+                await produce()
+                stream_ms = (loop.time() - turn_t0) * 1000.0
+            except Exception as exc:
+                abort_turn.set()
+                stream_error = exc
+            queue.put_nowait(None)
             await consumer_task
+        finally:
+            if not consumer_task.done():
+                abort_turn.set()
+                consumer_task.cancel()
+                await asyncio.gather(consumer_task, return_exceptions=True)
+
+        if stream_error is not None:
+            exc = stream_error
+            err_safe = redact(str(exc), extra=(getattr(provider, "proxy_url", ""),))
             if trace_dir is not None and trace_rec is not None:
                 trace_rec.update({
                     "status": "error",
                     "t_end": round(time.time(), 3),
-                    "error": str(exc),
+                    "error": err_safe,
                     "raw_output": "".join(raw_chunks),
                     "reasoning_content": str(getattr(provider, "last_reasoning", "") or ""),
                     "executed_lines": turn_executed_lines,
@@ -1195,8 +1322,8 @@ async def run_planner_loop(
                     "rejected": rejected_items,
                 })
                 write_json(trace_dir, f"turn_{turn:03d}.json", trace_rec)
-            on_event("planner.error", {"turn": turn, "error": str(exc)})
-            err_low = str(exc).lower()
+            on_event("planner.error", {"turn": turn, "error": err_safe})
+            err_low = err_safe.lower()
             is_transient = isinstance(exc, (ProviderError, httpx.HTTPError, asyncio.TimeoutError, ConnectionError)) and (
                 not isinstance(exc, ProviderError)
                 or any(
@@ -1217,23 +1344,23 @@ async def run_planner_loop(
                     )
                 )
             )
+            if terminal_result:
+                return RunResult(terminal_result["status"], terminal_result["summary"], turn, executed)
             if is_transient and consecutive_stream_err < max(0, cfg.max_stream_retries) and not is_stopped() and loop.time() < deadline - 10.0:
                 consecutive_stream_err += 1
-                on_event("planner.retry", {"turn": turn, "reason": "stream_error", "attempt": consecutive_stream_err, "error": redact(str(exc))[:160]})
+                on_event("planner.retry", {"turn": turn, "reason": "stream_error", "attempt": consecutive_stream_err, "error": err_safe[:160]})
                 await asyncio.sleep(min(4.0, 1.5 * consecutive_stream_err))
                 if use_kv:
                     if turn_executed_lines:
                         kv_turns.append((delta_text, "\n".join(turn_executed_lines)))
-                        prev_compact_results = [*turn_compact_results, f"(stream interrupted after {len(turn_executed_lines)} cmd(s): {redact(str(exc))[:120]})"]
+                        prev_compact_results = [*turn_compact_results, f"(stream interrupted after {len(turn_executed_lines)} cmd(s): {err_safe[:120]})"]
                     else:
-                        prev_compact_results = [*prev_compact_results[-3:], f"(previous API stream failed: {redact(str(exc))[:120]}; retrying)"]
+                        prev_compact_results = [*prev_compact_results[-3:], f"(previous API stream failed: {err_safe[:120]}; retrying)"]
                     prev_dropped_cmds = dropped_cmds
                 continue
-            return RunResult("error", str(exc), turn, executed)
+            return RunResult("error", err_safe, turn, executed)
 
         consecutive_stream_err = 0
-        await queue.put(None)
-        await consumer_task
         if hit_cmd_cap and not terminal_result and not abort_turn.is_set():
             cap_msg = f"(macro capped at {cfg.max_cmds_per_turn} commands this turn; inspect the updated image and continue)"
             history.append(cap_msg)
@@ -1340,7 +1467,7 @@ async def run_planner_loop(
             kv_turns.append((delta_text, assistant_text))
             prev_compact_results = turn_compact_results
             turn_had_motion = any(
-                ln.split(None, 1)[0].lower() in ("goto", "move", "grip", "gripper", "home", "wait", "pick", "place", "handoff", "press", "push", "pour", "refine")
+                is_motion_verb(ln.split(None, 1)[0])
                 for ln in turn_executed_lines
                 if ln.strip()
             )
@@ -1350,11 +1477,11 @@ async def run_planner_loop(
                 consecutive_ro_turns += 1
                 if consecutive_ro_turns >= 4:
                     prev_compact_results.append(
-                        f"[HARD PACE: {consecutive_ro_turns} consecutive turns with NO robot motion — stop repeating look/crop/to_world, pick your best coordinate NOW, and emit pick/place/press/push/pour/goto.]"
+                        f"[HARD PACE: {consecutive_ro_turns} consecutive turns with NO robot motion — stop repeating look/crop/to_world and issue a motion using the available commands.]"
                     )
                 elif consecutive_ro_turns >= 2:
                     prev_compact_results.append(
-                        f"[PACE: {consecutive_ro_turns} consecutive turns with NO robot motion; latest images are already attached — immediately emit a motion/skill (pick/place/press/goto) now.]"
+                        f"[PACE: {consecutive_ro_turns} consecutive turns with NO robot motion; latest images are already attached — use the available commands to move the robot now.]"
                     )
             if not turn_had_action and parser.prose:
                 prev_compact_results.append("ERROR: prose ignored; emit ONLY raw command lines.")

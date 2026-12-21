@@ -1,4 +1,4 @@
-"""Ensure vendored Freefall and sibling HexaShell checkouts are importable without mutating conda envs."""
+"""Ensure optional sibling checkouts are importable without overriding installed packages."""
 
 from __future__ import annotations
 
@@ -15,7 +15,15 @@ ROBODOJO_ROOT = Path(os.environ.get("ROBODOJO_ROOT") or (PROJECT_ROOT.parent / "
 
 
 def ensure_paths() -> None:
-    for candidate in (PROJECT_ROOT, FREEFALL_SRC, HEXASHELL_ROOT):
+    """Append local checkout paths without inserting ahead of site-packages or polluting top-level `freefall`."""
+    candidates: list[Path] = []
+    if (PROJECT_ROOT / "pyproject.toml").is_file():
+        candidates.append(PROJECT_ROOT)
+    if os.environ.get("FREEFALL_ROOT"):
+        candidates.append(FREEFALL_SRC)
+    if HEXASHELL_ROOT.is_dir():
+        candidates.append(HEXASHELL_ROOT)
+    for candidate in candidates:
         text = str(candidate)
         if candidate.is_dir() and text not in sys.path:
-            sys.path.insert(0, text)
+            sys.path.append(text)

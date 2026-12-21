@@ -34,7 +34,7 @@ jobs:
       - name: Verify installed package outside repo tree
         run: |
           cd /tmp
-          python -c "import rua_flow, rua_flow.planner, freefall; assert rua_flow.__version__ == '0.1.0'"
+          python -c "import importlib.util, rua_flow, rua_flow.planner, rua_flow._vendor.freefall; assert rua_flow.__version__ == '0.1.0'; assert importlib.util.find_spec('freefall') is None"
           rua-flow --help
           rua-flow doctor
 

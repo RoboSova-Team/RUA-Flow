@@ -49,7 +49,7 @@ CONTAINER_WORDS = frozenset(
     }
 )
 
-GRASP_SUBPART_QUERIES = ("handle", "earcup", "headband", "strap", "rim", "neck", "knob", "stem")
+GRASP_SUBPART_QUERIES = ("handle", "strap", "rim", "neck", "knob", "stem")
 
 QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "dustbin": ("trash bin", "bin", "trash can"),
@@ -68,6 +68,8 @@ _STOP_WORDS = frozenset(
         "a",
         "an",
         "this",
+        "fully", "completely", "securely", "precisely", "gently", "slowly",
+        "carefully", "firmly", "tightly", "all", "both", "each", "out", "back", "off", "down", "up",
         "that",
         "these",
         "those",
@@ -359,13 +361,21 @@ _LEADING_VERBS = frozenset(
         "create",
         "form",
         "win",
+        "navigate",
+        "go",
+        "walk",
+        "drive",
+        "approach",
+        "placing",
+        "setting",
+        "picking",
     }
 )
 
 _PLURAL_KEEP = frozenset({"headphones", "scissors", "glasses", "sunglasses", "tongs", "pliers", "tweezers", "chopsticks", "pants", "shorts", "jeans", "clothes", "shoes", "gloves", "socks", "keys"})
 
 _HOVER_RE = re.compile(
-    r"robot\.goto\(\s*['\"](left|right)['\"]\s*,\s*\(\s*([-+]?\d*\.?\d+)\s*,\s*([-+]?\d*\.?\d+)\s*,\s*([-+]?\d*\.?\d+)\s*\)"
+    r"robot\.goto\(\s*['\"](left|right|arm)['\"]\s*,\s*\(\s*([-+]?\d*\.?\d+)\s*,\s*([-+]?\d*\.?\d+)\s*,\s*([-+]?\d*\.?\d+)\s*\)"
     r"(?:[^)]*pitch\s*=\s*([-+]?\d*\.?\d+))?(?:[^)]*yaw\s*=\s*([-+]?\d*\.?\d+))?",
     re.I,
 )
@@ -383,8 +393,12 @@ SOM_PALETTE: tuple[tuple[int, int, int], ...] = (
 )
 
 
+_IRREGULAR_SINGULARS = {"shelves": "shelf", "knives": "knife", "leaves": "leaf", "halves": "half", "loaves": "loaf"}
+
 def _singularize(word: str) -> str:
     w = word.lower().strip()
+    if w in _IRREGULAR_SINGULARS:
+        return _IRREGULAR_SINGULARS[w]
     if len(w) <= 3 or w in _PLURAL_KEEP:
         return w
     if w.endswith("ies") and len(w) > 4:
@@ -401,8 +415,9 @@ def extract_target_queries(instruction: str, *, max_queries: int = 5) -> list[st
     text = (instruction or "").strip().lower()
     if not text:
         return []
-    # Drop trailing parentheticals and numeric measurement phrases like "by 10 cm"
+    # Drop trailing parentheticals, simulator metadata suffixes (e.g. "view 0 0 100 ... initstate 0 noise 39"), and numeric units
     text = re.sub(r"\([^)]*\)", " ", text)
+    text = re.sub(r"\b(?:view|initstate|noise|seed|camera_shift|distractor)(?:\s*=|\s+)[-+]?\d+.*$", " ", text)
     text = re.sub(r"\bby\s+\d+(?:\.\d+)?\s*(?:cm|mm|m|meters?|in|inches?)\b", " ", text)
     # Split on clause/preposition boundaries
     chunks = re.split(
@@ -494,7 +509,15 @@ def parse_hover_hint(text: str | None) -> dict[str, Any] | None:
     }
 
 
-def classify_mask_flags(warning: str | None, views: Sequence[str] | None, err_mm: float | None, size: Sequence[float] | None, label: str) -> list[str]:
+def classify_mask_flags(
+    warning: str | None,
+    views: Sequence[str] | None,
+    err_mm: float | None,
+    size: Sequence[float] | None,
+    label: str,
+    *,
+    max_span_m: float = GRIPPER_MAX_SPAN_M,
+) -> list[str]:
     flags: list[str] = []
     w = (warning or "").lower()
     if "height unknown" in w or "height guessed" in w:
@@ -505,7 +528,7 @@ def classify_mask_flags(warning: str | None, views: Sequence[str] | None, err_mm
         flags.append("occ")
     if size and len(size) >= 2:
         min_xy = min(float(size[0]), float(size[1]))
-        if min_xy > GRIPPER_MAX_SPAN_M and not is_container_label(label):
+        if min_xy > float(max_span_m) and not is_container_label(label):
             flags.append(f"wide>{min_xy * 100:.1f}cm")
     if is_container_label(label):
         flags.append("container")
@@ -640,8 +663,13 @@ def render_som_overlay(
     return np.asarray(img, dtype=np.uint8)
 
 
-def format_thing_compact(t: dict[str, Any]) -> str:
-    """Single compact line (~20-28 tokens) describing a measured Thing for the Planner."""
+def format_thing_compact(
+    t: dict[str, Any],
+    *,
+    profile: Any | None = None,
+    base_pose: Sequence[float] | None = None,
+) -> str:
+    """One compact, token-efficient line per measured Thing for the Planner's Scene memory."""
     tid = t["id"]
     label = str(t.get("label") or "obj").strip()
     color = t.get("color")
@@ -655,23 +683,50 @@ def format_thing_compact(t: dict[str, Any]) -> str:
     top_s = f" top={top:.3f}" if top is not None else ""
     sz = t.get("size")
     sz_s = f" sz={sz[0]*100:.1f}x{sz[1]*100:.1f}x{sz[2]*100:.1f}cm" if sz else ""
+    bbox_s = ""
+    if c is not None and sz is not None and len(sz) >= 3 and max(float(sz[0]), float(sz[1]), float(sz[2])) >= 0.18:
+        _yaw = t.get("grip_yaw")
+        if _yaw is not None:
+            import math as _m
+            _conv = getattr(profile, "pour_axis_convention", "arm_y_forward") if profile is not None else "arm_y_forward"
+            _long_deg = float(_yaw) if _conv == "arm_x_forward" else (float(_yaw) - 90.0)
+            _lr = _m.radians(_long_deg)
+            _hx = 0.5 * (abs(_m.cos(_lr)) * float(sz[0]) + abs(_m.sin(_lr)) * float(sz[1]))
+            _hy = 0.5 * (abs(_m.sin(_lr)) * float(sz[0]) + abs(_m.cos(_lr)) * float(sz[1]))
+            if _hx >= _hy or _hx >= 0.08:
+                bbox_s = f" x=[{float(c[0])-_hx:.2f},{float(c[0])+_hx:.2f}]"
+            else:
+                bbox_s = f" y=[{float(c[1])-_hy:.2f},{float(c[1])+_hy:.2f}]"
+        else:
+            xmin = float(c[0]) - 0.5 * float(sz[0])
+            xmax = float(c[0]) + 0.5 * float(sz[0])
+            bbox_s = f" x=[{xmin:.2f},{xmax:.2f}]"
     yaw = t.get("grip_yaw")
     yaw_s = f" yaw={yaw:.0f}" if yaw is not None else " yaw=any"
     views = t.get("views") or []
     err = t.get("err_mm")
     v_s = f" v={len(views)}" + (f"±{err:.0f}mm" if err is not None else "")
+    dual_arm = True if profile is None else bool(getattr(profile, "has_dual_arm", True))
     arm_s = ""
-    if c is not None:
+    if c is not None and dual_arm:
         arm_s = " arm=L" if float(c[0]) < -0.02 else " arm=R"
     on = t.get("on")
     on_s = f" on={on}" if on and on != "table" else ""
     flags = list(t.get("flags") or ())
     if "rough" in flags and not needs_refine({"hover": t.get("hover"), "flags": flags}, views, err):
         flags = [("rough(check-masks)" if f == "rough" else f) for f in flags]
+    max_w = float(getattr(profile, "skill_max_width_m", GRIPPER_MAX_SPAN_M)) if profile is not None else GRIPPER_MAX_SPAN_M
+    if sz is not None and len(sz) >= 2 and min(float(sz[0]), float(sz[1])) > max_w:
+        if not any(f.startswith("wide") for f in flags):
+            flags.append("wide->rim")
+    if profile is not None and getattr(profile, "has_mobile_base", False) and c is not None and base_pose is not None and len(base_pose) >= 2:
+        dist_xy = float(((float(c[0]) - float(base_pose[0])) ** 2 + (float(c[1]) - float(base_pose[1])) ** 2) ** 0.5)
+        if dist_xy > 0.72:
+            flags.append(f"far={dist_xy:.2f}m->drive")
     if t.get("parent_id"):
         flags.append(f"part:@T{t['parent_id']}")
     flag_s = f" [{' '.join(flags)}]" if flags else ""
-    return f"@T{tid} {name} c={c_s}{top_s}{sz_s}{yaw_s}{v_s}{arm_s}{on_s}{flag_s}"
+    return f"@T{tid} {name} c={c_s}{top_s}{sz_s}{bbox_s}{yaw_s}{v_s}{arm_s}{on_s}{flag_s}"
 
 
 _PREP_CUT_RE = re.compile(
@@ -693,13 +748,18 @@ def query_root(label: str) -> str:
     return _singularize(toks[-1])
 
 
-def format_scene_compact(things: Sequence[dict[str, Any]]) -> str:
+def format_scene_compact(
+    things: Sequence[dict[str, Any]],
+    *,
+    profile: Any | None = None,
+    base_pose: Sequence[float] | None = None,
+) -> str:
     found = [t for t in things if t.get("found", True) and t.get("center") is not None]
     if not found:
         return "(none)"
     fresh = [t for t in found if "stale" not in (t.get("flags") or ())]
     stale = [t for t in found if "stale" in (t.get("flags") or ())]
-    lines = [format_thing_compact(t) for t in fresh]
+    lines = [format_thing_compact(t, profile=profile, base_pose=base_pose) for t in fresh]
     if stale:
         lines.append("Stale (re-scanned, likely moved; do not reuse old coords): " + ", ".join(f"@T{t['id']}({t.get('label','obj')})" for t in stale))
     return "\n".join(lines) if lines else "(none)"

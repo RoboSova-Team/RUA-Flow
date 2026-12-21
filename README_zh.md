@@ -100,38 +100,29 @@
 
 ## 快速开始
 
-需要 **Python 3.11+**（内置的 `rua_flow/_vendor/freefall` 依赖标准库 `tomllib`）。离线单元测试与独立 mock 服务开箱即用，无需仿真器与 GPU；在 **RoboDojo** 上运行完整仿真评测还需在同级目录准备 [HexaShell](https://github.com/HexaFuture/HexaShell)、[RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo) 以及运行中的 **SAM3** 感知服务（可通过 `HEXASHELL_ROOT`、`ROBODOJO_ROOT`、`RUA_FLOW_SAM3_URL` 覆盖路径）。
+### 1. 运行评测
+
+准备 Python 3.11+、[HexaShell](https://github.com/HexaFuture/HexaShell)、SAM3 和对应的仿真环境。
 
 ```bash
-# 1. 安装包（会自动打包内置的 freefall），或直接安装核心依赖
-pip install -e .                 # 或：pip install . / pip install -r requirements.txt
-# pip install -e ".[robodojo]"   # 可选：包含 RoboDojo / XPolicyLab 桥接依赖
-
-# 2. 检查环境并运行离线单元测试
-rua-flow doctor                  # 或：python -m rua_flow.cli doctor
-python tests/test_core.py
-
-# 3. 启动独立离线 mock 服务并验证健康检查
-bash scripts/run_mock.sh
-# 另开终端验证：
-curl http://127.0.0.1:18765/api/health
+pip install -e ".[robodojo]"
+rua-flow run --dataset robodojo --task stack_blocks --gpu 0
+rua-flow run --dataset robocasa --task CloseFridge --gpu 0
+rua-flow run --dataset libero --task libero_goal_swap_t3 --gpu 0
 ```
 
-如需接入多模态大模型在 **RoboDojo** 上评测，请先将 `.env.example` 复制到仓库外部（避免密钥进入 git），填入接口地址与 API Key 后启动（注：`run_robodojo.sh` 默认设置 NVIDIA Isaac Sim `ACCEPT_EULA=Y`，可通过环境变量覆盖；可选的 `rua_flow/services/valen_server.py` 需启用 `trust_remote_code=True`，请仅加载可信权重）：
+按 [`.env.example`](.env.example) 设置仿真环境的 Python 路径，或用 `--python` 指定。更多数据集与参数见 `rua-flow run --help`。
 
-```bash
-mkdir -p ~/.config/rua-flow
-cp .env.example ~/.config/rua-flow/env && chmod 600 ~/.config/rua-flow/env
+### 2. 扩展
 
-bash scripts/run_robodojo.sh stack_blocks 0 0   # [TASK] [SEED] [GPU]
-bash scripts/run_viewer.sh 7873                 # 可选：零依赖轨迹回放页面
-```
+- 按 [`.env.example`](.env.example) 导出模型变量，替换默认的 `demo`。参考 [`pick`](rua_flow/skills/pick_place.py) 编写并[注册技能](rua_flow/skills/__init__.py)。
+- 在 [profiles.py](rua_flow/profiles.py) 注册机器人配置，在 [HexaShell 后端](rua_flow/backends/hexashell_bench.py) 接入新基准并更新 [CLI](rua_flow/cli.py) 的 `--dataset` 选项。
 
 <details>
 <summary>目录结构</summary>
 
 ```text
-rua_flow/                # 核心包（Planner、异步会话、动作原语、感知、安全校验、CLI、回放器、服务与内置 freefall）
+rua_flow/                # 核心包
 integrations/robodojo/   # RoboDojo XPolicyLab 策略桥接（RUAFlow）
 scripts/                 # 启动脚本（run_mock.sh、run_robodojo.sh、run_viewer.sh、valen_service.sh）与 bench_one.py
 tests/                   # 离线单元与集成测试（test_core.py）

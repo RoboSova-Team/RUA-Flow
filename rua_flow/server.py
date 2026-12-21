@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import threading
 from http import HTTPStatus
@@ -9,8 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from ._vendor.freefall.config import _is_loopback, check_base_url
+from .env import env_bool, env_opt
 from .redact import redact_text as redact
-
 from .session import RUASession
 
 
@@ -18,8 +20,17 @@ class _Server(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, addr: tuple[str, int], session: RUASession) -> None:
+    def __init__(
+        self,
+        addr: tuple[str, int],
+        session: RUASession,
+        *,
+        auth_token: str | None = None,
+        allow_base_url_override: bool = False,
+    ) -> None:
         self.session = session
+        self.auth_token = auth_token
+        self.allow_base_url_override = allow_base_url_override
         super().__init__(addr, _Handler)
 
 
@@ -44,9 +55,25 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def _send_json(self, status: int, payload: Any, extra: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8")
+        self._send_bytes(status, body, "application/json; charset=utf-8", extra=extra)
+
+    def _require_auth(self) -> bool:
+        token = getattr(self.server, "auth_token", None)
+        if not token:
+            return True
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            presented = auth[7:].strip()
+            if hmac.compare_digest(presented, token):
+                return True
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {"error": "unauthorized"},
+            extra={"WWW-Authenticate": "Bearer"},
+        )
+        return False
 
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or "0")
@@ -71,11 +98,13 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "backend": self.session.backend.kind})
                 return
+            if not self._require_auth():
+                return
             if path == "/api/state":
                 self._send_json(HTTPStatus.OK, self.session.state_dict())
                 return
             if path == "/api/observe":
-                cam = (qs.get("cam") or ["head"])[0]
+                cam = (qs.get("cam") or [self.session.profile.primary_cam])[0]
                 include_image = (qs.get("image") or ["1"])[0] not in ("0", "false")
                 include_all = (qs.get("all") or ["0"])[0] in ("1", "true")
                 self._send_json(HTTPStatus.OK, self.session.observe(cam=cam, include_image=include_image, include_all=include_all))
@@ -103,6 +132,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
+        if not self._require_auth():
+            return
         try:
             body = self._read_json()
             if path == "/api/run_task":
@@ -135,7 +166,11 @@ class _Handler(BaseHTTPRequestHandler):
                 if not isinstance(questions, list):
                     raise ValueError("questions must be a list")
                 res = self.session.call_sync(
-                    self.session.decide(questions, text=str(body.get("text") or ""), cam=str(body.get("cam") or "head")),
+                    self.session.decide(
+                        questions,
+                        text=str(body.get("text") or ""),
+                        cam=str(body.get("cam") or self.session.profile.primary_cam),
+                    ),
                     timeout=30.0,
                 )
                 self._send_json(HTTPStatus.OK, {"answers": res})
@@ -147,11 +182,17 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/api/config":
                 raw_mt = body.get("max_turns")
                 raw_ms = body.get("max_seconds")
+                req_base_url = body.get("base_url")
+                if req_base_url is not None:
+                    if not getattr(self.server, "allow_base_url_override", False):
+                        raise ValueError("base_url override via HTTP is disabled; set RUA_FLOW_ALLOW_API_BASE_URL=1 to enable")
+                    if str(req_base_url).strip():
+                        check_base_url("api", str(req_base_url).strip())
                 res = self.session.call_sync(
                     self.session.update_config(
                         provider=body.get("provider"),
                         decider=body.get("decider"),
-                        base_url=body.get("base_url"),
+                        base_url=req_base_url,
                         reasoning_effort=body.get("reasoning_effort"),
                         max_turns=None if raw_mt in (None, "") else int(raw_mt),
                         max_seconds=None if raw_ms in (None, "") else float(raw_ms),
@@ -185,11 +226,35 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class ControlServer:
-    def __init__(self, session: RUASession, host: str = "127.0.0.1", port: int = 18765) -> None:
+    def __init__(
+        self,
+        session: RUASession,
+        host: str = "127.0.0.1",
+        port: int = 18765,
+        *,
+        auth_token: str | None = None,
+        allow_base_url_override: bool | None = None,
+    ) -> None:
+        effective_token = env_opt("API_TOKEN") if auth_token is None else (auth_token.strip() or None)
+        if not _is_loopback(host) and not effective_token and not env_bool("ALLOW_UNAUTHENTICATED_REMOTE", False):
+            raise ValueError(
+                f"Refusing to bind ControlServer to non-loopback host {host!r} without auth_token / RUA_FLOW_API_TOKEN "
+                "(set RUA_FLOW_ALLOW_UNAUTHENTICATED_REMOTE=1 only on a trusted isolated network)"
+            )
+        effective_base_override = (
+            env_bool("ALLOW_API_BASE_URL", False) if allow_base_url_override is None else bool(allow_base_url_override)
+        )
         self.session = session
         self.host = host
         self.port = port
-        self._httpd = _Server((host, port), session)
+        self.auth_token = effective_token
+        self.allow_base_url_override = effective_base_override
+        self._httpd = _Server(
+            (host, port),
+            session,
+            auth_token=effective_token,
+            allow_base_url_override=effective_base_override,
+        )
         self.port = int(self._httpd.server_address[1])
         self._thread: threading.Thread | None = None
 

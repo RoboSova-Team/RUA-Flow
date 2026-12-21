@@ -18,10 +18,10 @@ from typing import Any, Sequence
 
 import httpx
 
-from freefall.config import Config, split_spec
-from freefall.decide import Answer, Decider, Question, get_decider
-from freefall.decide.structured import levels as default_levels
-from freefall.types import Frame
+from ._vendor.freefall.config import Config, split_spec
+from ._vendor.freefall.decide import Answer, Decider, Question, get_decider
+from ._vendor.freefall.decide.structured import levels as default_levels
+from ._vendor.freefall.types import Frame
 
 from .env import env_str
 from .redact import redact_text
@@ -137,6 +137,16 @@ class ValenDecider:
             self._clients[loop_id] = c
         return c
 
+    async def aclose(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            if not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
     async def decide(
         self,
         questions: list[Question],
@@ -172,7 +182,8 @@ class ValenDecider:
         client = self._client()
         resp = await client.post(self.endpoint, headers=headers, json=body, timeout=self.timeout_s)
         if not resp.is_success:
-            raise RuntimeError(f"Valen HTTP {resp.status_code}: {resp.text[:240]}")
+            err_body = redact_text(resp.text[:240], extra=(self.api_key or "",))
+            raise RuntimeError(f"Valen HTTP {resp.status_code}: {err_body}")
         data = resp.json()
         rows = data.get("answers") or []
         by_name = {r.get("name"): r for r in rows if isinstance(r, dict)}
@@ -339,6 +350,16 @@ class JevDecider:
             self._clients[lid] = c
         return c
 
+    async def aclose(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            if not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
     async def decide(
         self,
         questions: list[Question],
@@ -388,9 +409,9 @@ class JevDecider:
                     "type": "noul",
                     "instructions": (
                         "Compare after_image against before_image. Has the requested robot task been clearly "
-                        "and completely achieved in after_image? For stacking, all target blocks must form one "
-                        "vertical stable tower. For pickup by X cm, the object must be visibly held well above "
-                        "the table. Return true only if clearly complete."
+                        "and completely achieved in after_image? Check that the required goal state is visibly "
+                        "satisfied and stable, not merely approached or partially moved. Return true only if "
+                        "clearly complete."
                     ),
                 }
             elif q.kind == "score":
